@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/roomette"
+	"github.com/adrianliechti/roomette/vsock"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
 )
@@ -80,7 +81,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		cfg.InitFiles["timmy-worker"] = []byte(workerScript)
 		cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	} else {
-		cfg.InitFiles["timmy-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/wdd\n")
+		cfg.InitFiles["timmy-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/vdd\n")
 	}
 	if j.Dockerfile != nil {
 		cfg.InitFiles["timmy-Dockerfile"] = j.Dockerfile
@@ -95,7 +96,9 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	}
 	defer cfg.Network.Close()
 	if j.Build != nil {
-		closeAuth, err := attachBuildAuth(ctx, cfg.Network, cfg.InitFiles)
+		cfg.Sockets = vsock.New()
+		defer cfg.Sockets.Close()
+		closeAuth, err := attachBuildAuth(ctx, cfg.Sockets, cfg.InitFiles)
 		if err != nil {
 			return err
 		}

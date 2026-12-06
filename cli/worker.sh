@@ -15,7 +15,7 @@ rm -rf "$base/tools"
 stage_dir=$base/staging
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir/context" "$stage_dir/result" /run/timmy-context /run/timmy-result /run/timmy-dockerfile
-tar -xf /dev/wdc -C "$stage_dir/context"
+tar -xf /dev/vdc -C "$stage_dir/context"
 mount --bind "$stage_dir/context" /run/timmy-context
 mount -o remount,bind,ro /run/timmy-context
 mount --bind "$stage_dir/result" /run/timmy-result
@@ -84,15 +84,23 @@ if [ -z "$ready" ]; then
     exit 1
 fi
 cat /run/timmy-workers.log >&2
-# Only buildctl uses this helper. Its config and the per-boot TLS material
-# live outside the build context, image layers and persistent worker cache.
+# Only buildctl uses this helper. Its config and the per-boot token live
+# outside the build context, image layers and persistent worker cache. The
+# host answers on a stream: the token and the registry go out, a line each,
+# and "ok" comes back before the credentials.
 authdir=$(mktemp -d /run/timmy-auth.XXXXXX)
 printf '%s\n' '{"credsStore":"timmy-host"}' >"$authdir/config.json"
 cat >"$authdir/docker-credential-timmy-host" <<'HELPER'
 #!/bin/sh
 [ "$1" = get ] || exit 1
-exec curl -q --silent --show-error --fail --noproxy '*' --config /run/kw-lower/timmy-auth-curl --data-binary @-
+. /run/kw-lower/timmy-auth
+exec kwbox vsock open 3="$port" -- /bin/sh -c '
+. /run/kw-lower/timmy-auth
+{ printf "%s\n" "$token"; cat; echo; } >&3
+IFS= read -r status <&3
+[ "$status" = ok ] || { echo "$status" >&2; exit 1; }
+exec cat <&3'
 HELPER
 chmod 700 "$authdir/docker-credential-timmy-host"
 DOCKER_CONFIG="$authdir" PATH="$authdir:$PATH" buildctl "$@"
-tar -cf /dev/wdd -C /run/timmy-result .
+tar -cf /dev/vdd -C /run/timmy-result .

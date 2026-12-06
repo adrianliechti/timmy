@@ -1,14 +1,13 @@
 # syntax=docker/dockerfile:1
 # check=skip=FromPlatformFlagConstDisallowed
-# timmy's guest image: cli/assets/guest.erofs, the read-only root that
-# Roomette mounts for builds and runs. build.sh runs this build with Docker
-# and writes the image and its checksum to cli/assets.
+# timmy's guest image: guest.erofs, the read-only root that Roomette mounts
+# for builds and runs. build.sh runs this build with Docker, compresses the
+# image and writes it and its checksum to cli/assets.
 #
 # The root is the official Alpine image with the packages below, and the
 # release binaries of BuildKit and crun. Debian from snapshot.debian.org
-# strips the binaries and makes the image: Alpine's mkfs.erofs cannot
-# compress with zstd. Everything is pinned and every file gets the same
-# time, so a rebuild makes the same image. Alpine keeps only the latest
+# strips the binaries and makes the image. Everything is pinned and no file
+# is newer than SOURCE_DATE_EPOCH, so a rebuild makes the same image. Alpine keeps only the latest
 # version of a package: once one of these is updated, the build fails until
 # APK_PACKAGES names the new versions.
 
@@ -16,10 +15,12 @@ ARG ALPINE_IMAGE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e08478660210859
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG DEBIAN_SNAPSHOT=20261130T000000Z
 
-# The guest scripts need bash for /dev/tcp, curl for the credential helper
-# and GNU tar to unpack image file systems. run --init mounts the static tini
-# into the container, where it runs with whatever libraries the image has or
-# lacks. The rest is what they need.
+# The guest scripts are bash's, and GNU tar unpacks image file systems. run
+# --init mounts the static tini into the container, where it runs with
+# whatever libraries the image has or lacks. curl was the credential
+# helper's, which talks to the host through kwbox now: it and the libraries
+# that only it needs can go when the image is next built. The rest is what
+# the others need.
 ARG APK_PACKAGES="bash=5.3.9-r1 curl=8.23.0-r0 tar=1.35-r5 tini-static=0.19.0-r3 \
     acl-libs=2.3.2-r1 brotli-libs=1.2.1-r0 c-ares=1.34.9-r0 libcurl=8.23.0-r0 \
     libidn2=2.3.8-r0 libncursesw=6.6_p20260516-r0 libpsl=0.21.5-r3 libunistring=1.4.2-r0 \
@@ -57,14 +58,14 @@ COPY --from=binaries /out/ /usr/local/bin/
 RUN echo loop >/usr/lib/kw-distro && \
     echo alpine-3.24.4-buildkit-0.32.2-crun-1.31-tini >/usr/lib/kw-image
 
-# mkfs.erofs reads the root in place, with its owners and modes. Level 19
-# with 1 MiB clusters gives the smallest image, 8 percent below level 15,
-# and a guest starts no slower from it. One worker, the fixed time and the
-# fixed UUID make the image depend on its files alone.
+# mkfs.erofs reads the root in place, with its owners and modes. The image
+# is not compressed: the guest's kernel reads it as it is, and timmy keeps
+# it compressed on the host. One worker, the fixed time and the fixed UUID
+# make the image depend on its files alone.
 FROM tools AS erofs
 ARG SOURCE_DATE_EPOCH
 RUN --mount=type=bind,from=rootfs,target=/rootfs \
-    mkfs.erofs --quiet --workers=1 -zzstd,level=19 -C1048576 -Efragments,dedupe -L kwroot \
+    mkfs.erofs --quiet --workers=1 -L kwroot \
         -T"$SOURCE_DATE_EPOCH" -U6c6f6f70-646f-636b-6572-677565737400 /guest.erofs /rootfs && \
     fsck.erofs /guest.erofs
 

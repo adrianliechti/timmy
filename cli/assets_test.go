@@ -6,25 +6,26 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-//go:embed assets/guest.erofs.sha256
+//go:embed assets/guest.erofs.zst.sha256
 var guestImageSum string
 
 // The kernel's /init accepts the embedded image as its root: an EROFS volume
-// labelled kwroot, served read-only from the executable. It is the image
-// whose checksum the build recorded.
+// labelled kwroot, decompressed from the executable and served read-only. It
+// is the image whose checksum the build recorded.
 func TestEmbeddedGuestImage(t *testing.T) {
 	pin := strings.Fields(guestImageSum)
-	if len(pin) != 2 || pin[1] != "guest.erofs" {
-		t.Fatalf("assets/guest.erofs.sha256 is %q, want the SHA-256 of guest.erofs", guestImageSum)
+	if len(pin) != 2 || pin[1] != "guest.erofs.zst" {
+		t.Fatalf("assets/guest.erofs.zst.sha256 is %q, want the SHA-256 of guest.erofs.zst", guestImageSum)
 	}
 	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(guestImage))); got != pin[0] {
-		t.Fatalf("assets/guest.erofs SHA-256 is %s, want %s: run internal/guest/build.sh", got, pin[0])
+		t.Fatalf("assets/guest.erofs.zst SHA-256 is %s, want %s: run internal/guest/build.sh", got, pin[0])
 	}
 	t.Setenv("ROOMETTE_DIR", "")
 	t.Setenv("ROOMETTE_KERNEL", "")
@@ -38,14 +39,13 @@ func TestEmbeddedGuestImage(t *testing.T) {
 	if d.Image == nil || d.File != nil {
 		t.Fatal("expected an embedded read-only disk")
 	}
-	if d.Size != int64(len(guestImage)) || d.Size%512 != 0 {
-		t.Fatalf("invalid disk size %d for %d bytes", d.Size, len(guestImage))
+	// All of the image decompresses, in whole sectors.
+	image, err := io.ReadAll(io.NewSectionReader(d.Image, 0, d.Size))
+	if err != nil || int64(len(image)) != d.Size || d.Size%512 != 0 {
+		t.Fatalf("read %d bytes of a disk of %d: %v", len(image), d.Size, err)
 	}
 	// The superblock is at offset 1024 and holds the volume label at 64.
-	sb := make([]byte, 80)
-	if _, err := d.Image.ReadAt(sb, 1024); err != nil {
-		t.Fatal(err)
-	}
+	sb := image[1024 : 1024+80]
 	if magic := binary.LittleEndian.Uint32(sb); magic != 0xe0f5e1e2 {
 		t.Fatalf("not an EROFS image: magic %#x", magic)
 	}
@@ -54,6 +54,7 @@ func TestEmbeddedGuestImage(t *testing.T) {
 	}
 }
 
+// An image of the user's own is a file as it is, or a compressed one.
 func TestGuestDiskOverride(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ROOMETTE_DIR", "")
@@ -70,6 +71,20 @@ func TestGuestDiskOverride(t *testing.T) {
 	}
 	if d := disks[0]; d.File == nil || d.File.Name() != path || !d.ReadOnly || d.Image != nil {
 		t.Fatal("expected a read-only file-backed override")
+	}
+
+	compressed := filepath.Join(dir, "guest.erofs.zst")
+	if err := os.WriteFile(compressed, []byte(guestImage), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ROOMETTE_DISTRO", compressed)
+	var again guestDisks
+	defer again.close()
+	if _, err := again.boot(); err != nil {
+		t.Fatal(err)
+	}
+	if d := again[0]; d.Image == nil || d.File == nil || d.File.Name() != compressed || d.Size <= int64(len(guestImage)) {
+		t.Fatal("expected the compressed override to be decompressed from its file")
 	}
 }
 

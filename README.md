@@ -74,6 +74,8 @@ timmy volume delete data
 
 As in Docker, a container that mounts an empty volume first fills it with what the image has at that path. Those files keep their owners for as long as `timmy` runs, as the files that a container gives an owner do. `-v data:/path:nocopy`, `--mount type=volume,…,volume-nocopy` and `nocopy` in a Compose file leave the volume empty.
 
+A mount, of a volume or of a host directory, is a virtio-fs share: the container works on the host's files themselves. What a host program or another container changes shows up within a second. File locks hold among the processes of one container, not between containers. FIFOs and Unix sockets that a container makes in a mount work for its own processes, and the host has an empty file for each until the last container that uses the directory has stopped.
+
 `volume delete` takes names or `--all`, and `volume prune` deletes every volume that no running container uses. Neither deletes a volume while a container uses it.
 
 ## Compose
@@ -153,7 +155,7 @@ Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pull
 
 Run `task roomette:local` to build `./timmy` with the Roomette module in your Go workspace. For a new workspace, put the checkout in `../roomette`. The local Go workspace also applies to `go build` and `go test`. Use `task roomette:download` to update and build the published module, or `GOWORK=off` for an individual command.
 
-Set `ROOMETTE_KERNEL` to load a specific kernel file, `ROOMETTE_DIR` to load it from a Roomette checkout, or `ROOMETTE_DISTRO` to supply a guest root disk.
+Set `ROOMETTE_KERNEL` to load a specific kernel file, `ROOMETTE_DIR` to load it from a Roomette checkout, or `ROOMETTE_DISTRO` to supply a guest root disk: an image as it is, or one compressed as `internal/guest/build.sh` makes it.
 
 To embed the CLI, import `github.com/adrianliechti/timmy/cli` and call `(cli.Command{Name: "mytool container"}).Run(ctx, args)`.
 

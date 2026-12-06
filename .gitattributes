@@ -1,2 +1,3 @@
 *.sh text eol=lf
 *.erofs binary
+*.zst binary

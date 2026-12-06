@@ -1,114 +1,98 @@
 package cli
 
 import (
+	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/subtle"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
-	"math/big"
-	"net"
-	"net/http"
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/roomette"
+	"github.com/adrianliechti/roomette/vsock"
 	"github.com/google/go-containerregistry/pkg/authn"
 )
 
 // buildctl runs Docker's credential helper protocol inside the VM. The helper
-// asks the host keychain for one registry at a time. A build has its own TLS
-// certificate and access token because RUN steps share its virtual network.
-func attachBuildAuth(ctx context.Context, network *roomette.Network, files map[string][]byte) (func(), error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	cert := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Unix(0, 0), // The guest clock may lag behind the host.
-		NotAfter:     time.Now().AddDate(1, 0, 0),
-		IPAddresses:  []net.IP{net.ParseIP(roomette.GatewayIP)},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &cert, &cert, &key.PublicKey, key)
-	if err != nil {
-		return nil, err
-	}
-	listener, err := network.Listen(0)
+// asks the host keychain for one registry at a time, over a stream to the
+// host that no network carries. A build has its own access token, which the
+// helper reads from a file that the RUN steps do not see.
+func attachBuildAuth(ctx context.Context, sockets *vsock.Device, files map[string][]byte) (func(), error) {
+	listener, err := sockets.Listen(0)
 	if err != nil {
 		return nil, err
 	}
 	token := rand.Text()
-	server := &http.Server{
-		Handler:           buildCredentialHandler(token, authn.DefaultKeychain),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		IdleTimeout:       30 * time.Second,
-	}
-	tlsConfig := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
-	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = server.Serve(tls.NewListener(listener, tlsConfig))
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				// For the request alone: looking the credentials up may
+				// take as long as a person takes to unlock a keychain.
+				c.SetReadDeadline(time.Now().Add(15 * time.Second))
+				serveBuildCredential(ctx, c, token, authn.DefaultKeychain)
+			}()
+		}
 	}()
-	files["timmy-auth-ca.pem"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	files["timmy-auth-curl"] = []byte(fmt.Sprintf("url = \"https://%s/credentials\"\nheader = \"Authorization: Bearer %s\"\ncacert = \"/run/kw-lower/timmy-auth-ca.pem\"\n", listener.Addr(), token))
+	files["timmy-auth"] = []byte(fmt.Sprintf("port=%d\ntoken=%s\n", listener.Port(), token))
 	return func() {
-		server.Close()
+		listener.Close()
 		<-done
 	}, nil
 }
 
-func buildCredentialHandler(token string, keychain authn.Keychain) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/credentials" || r.Method != http.MethodPost {
-			http.NotFound(w, r)
-			return
-		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
-		if err != nil {
-			http.Error(w, "invalid registry", http.StatusBadRequest)
-			return
-		}
-		host := strings.TrimSpace(string(raw))
-		reg, err := loginRegistry(host)
-		if host == "" || err != nil {
-			http.Error(w, "invalid registry", http.StatusBadRequest)
-			return
-		}
-		a, err := authn.Resolve(r.Context(), keychain, reg)
-		if err != nil {
-			http.Error(w, "host credential lookup failed", http.StatusInternalServerError)
-			return
-		}
-		auth, err := authn.Authorization(r.Context(), a)
-		if err != nil {
-			http.Error(w, "host credential lookup failed", http.StatusInternalServerError)
-			return
-		}
-		cred := struct{ Username, Secret string }{auth.Username, auth.Password}
-		if auth.IdentityToken != "" {
-			cred.Username = "<token>"
-			cred.Secret = auth.IdentityToken
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(cred)
-	})
+// serveBuildCredential answers one request of the helper: the token and the
+// registry, a line each. The answer is a line that says "ok", then the
+// credentials as JSON, or a line that says what went wrong.
+func serveBuildCredential(ctx context.Context, c io.ReadWriter, token string, keychain authn.Keychain) {
+	lines := bufio.NewReader(io.LimitReader(c, 4096))
+	got, err := lines.ReadString('\n')
+	if err != nil || subtle.ConstantTimeCompare([]byte(strings.TrimSuffix(got, "\n")), []byte(token)) != 1 {
+		fmt.Fprintln(c, "unauthorized")
+		return
+	}
+	host, err := lines.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		fmt.Fprintln(c, "invalid registry")
+		return
+	}
+	cred, err := buildCredential(ctx, keychain, strings.TrimSpace(host))
+	if err != nil {
+		fmt.Fprintln(c, err)
+		return
+	}
+	fmt.Fprintln(c, "ok")
+	_ = json.NewEncoder(c).Encode(cred)
+}
+
+type buildCredentials struct{ Username, Secret string }
+
+func buildCredential(ctx context.Context, keychain authn.Keychain, host string) (buildCredentials, error) {
+	reg, err := loginRegistry(host)
+	if host == "" || err != nil {
+		return buildCredentials{}, errors.New("invalid registry")
+	}
+	a, err := authn.Resolve(ctx, keychain, reg)
+	if err != nil {
+		return buildCredentials{}, errors.New("host credential lookup failed")
+	}
+	auth, err := authn.Authorization(ctx, a)
+	if err != nil {
+		return buildCredentials{}, errors.New("host credential lookup failed")
+	}
+	cred := buildCredentials{auth.Username, auth.Password}
+	if auth.IdentityToken != "" {
+		cred.Username = "<token>"
+		cred.Secret = auth.IdentityToken
+	}
+	return cred, nil
 }

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/roomette"
 	"github.com/containerd/console"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -39,18 +38,16 @@ func (s *guestServices) attachInput(o runOptions, stdin *os.File, tty terminal, 
 		size := windowSize(tty)
 		spec.Process.ConsoleSize = &size
 		if tty != nil {
-			port, _, err := s.start(func(c net.Conn) error { return s.sendWindowChanges(c, tty, size) })
-			if err != nil {
+			if _, err := s.start(7, func(c net.Conn) error { return s.sendWindowChanges(c, tty, size) }); err != nil {
 				return err
 			}
-			fmt.Fprintf(setup, "exec 7<>/dev/tcp/%s/%s\n", roomette.GatewayIP, port)
 		}
 	}
 	if !o.interactive {
 		setup.WriteString("exec 6</dev/null\n")
 		return nil
 	}
-	port, _, err := s.start(func(c net.Conn) error {
+	_, err := s.start(6, func(c net.Conn) error {
 		if tty != nil {
 			if err := tty.SetRaw(); err != nil {
 				s.cancel(fmt.Errorf("set terminal input mode: %w", err))
@@ -60,11 +57,7 @@ func (s *guestServices) attachInput(o runOptions, stdin *os.File, tty terminal, 
 		}
 		return copyInput(s.ctx, c, stdin)
 	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(setup, "exec 6<>/dev/tcp/%s/%s\n", roomette.GatewayIP, port)
-	return nil
+	return err
 }
 
 func windowSize(tty terminal) specs.Box {

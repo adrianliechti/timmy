@@ -743,13 +743,20 @@ secrets:
 		t.Fatalf("%v: stdout %q, stderr %q", err, &stdout, &stderr)
 	}
 	// A file belongs to the user of the container unless the service names
-	// another, and one from the host is as it is there.
-	files := `files  | /app.conf 0444 1000:1000 "name=demo\n"
+	// another, and one from the host is as it is there. The other services
+	// print while files does, so its lines are taken from among theirs.
+	want := `files  | /app.conf 0444 1000:1000 "name=demo\n"
 files  | /etc/app/token 0440 7:1000 "from a variable"
 files  | /run/secrets/key 0444 1000:1000 "it's $HOME"
 files  | /run/secrets/pem 0644 0:0 "from a file\n"
 `
-	if !strings.Contains(stdout.String(), files) {
+	var files strings.Builder
+	for line := range strings.Lines(stdout.String()) {
+		if strings.HasPrefix(line, "files  | ") {
+			files.WriteString(line)
+		}
+	}
+	if files.String() != want {
 		t.Fatalf("configs and secrets: stdout %q, stderr %q", &stdout, &stderr)
 	}
 }

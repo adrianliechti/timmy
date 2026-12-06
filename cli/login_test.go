@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,27 +99,31 @@ esac
 	if _, err := loginWithInput(t, "password\n", "-u", "test", "--password-stdin", "private.example.test"); err != nil {
 		t.Fatal(err)
 	}
-	handler := buildCredentialHandler("build-token", authn.DefaultKeychain)
 	for _, tc := range []struct {
 		token, registry string
-		code            int
+		status          string
 		user, secret    string
 	}{
-		{"wrong", "private.example.test", 401, "", ""},
-		{"build-token", "private.example.test", 200, "test", "password"},
-		{"build-token", "anonymous.example.test", 200, "", ""},
-		{"build-token", "invalid.example/path", 400, "", ""},
+		{"wrong", "private.example.test", "unauthorized", "", ""},
+		{"build-token", "private.example.test", "ok", "test", "password"},
+		{"build-token", "anonymous.example.test", "ok", "", ""},
+		{"build-token", "invalid.example/path", "invalid registry", "", ""},
+		{"build-token", "", "invalid registry", "", ""},
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/credentials", strings.NewReader(tc.registry))
-		req.Header.Set("Authorization", "Bearer "+tc.token)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != tc.code {
-			t.Fatalf("%s: %d %s", tc.registry, rec.Code, rec.Body.String())
+		// As the helper sends it: the registry with a line's end of the
+		// helper's own.
+		var answer bytes.Buffer
+		serveBuildCredential(t.Context(), struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader(tc.token + "\n" + tc.registry + "\n"), &answer}, "build-token", authn.DefaultKeychain)
+		status, rest, _ := strings.Cut(answer.String(), "\n")
+		if status != tc.status {
+			t.Fatalf("%s: %q", tc.registry, answer.String())
 		}
-		if rec.Code == http.StatusOK {
+		if status == "ok" {
 			var c struct{ Username, Secret string }
-			if err := json.NewDecoder(rec.Body).Decode(&c); err != nil || c.Username != tc.user || c.Secret != tc.secret {
+			if err := json.Unmarshal([]byte(rest), &c); err != nil || c.Username != tc.user || c.Secret != tc.secret {
 				t.Fatalf("%s: unexpected helper credentials, %v", tc.registry, err)
 			}
 		}
@@ -150,7 +152,7 @@ func TestGuestPrivateBase(t *testing.T) {
 	orig := workerScript
 	t.Cleanup(func() { workerScript = orig })
 	workerScript = `set -eu
-tar -xf /dev/wdc -C /run private-registry
+tar -xf /dev/vdc -C /run private-registry
 /run/private-registry >/run/test-registry.log 2>&1 &
 registry_pid=$!
 until [ -f /run/test-registry.ready ]; do
