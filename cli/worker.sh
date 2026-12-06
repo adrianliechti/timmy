@@ -95,10 +95,11 @@ cat >"$authdir/docker-credential-timmy-host" <<'HELPER'
 [ "$1" = get ] || exit 1
 . /run/kw-lower/timmy-auth
 exec kwbox vsock open 3="$port" -- /bin/sh -c '
-{ printf "%s\n" "$1"; cat; echo; } >&3
+. /run/kw-lower/timmy-auth
+{ printf "%s\n" "$token"; cat; echo; } >&3
 IFS= read -r status <&3
 [ "$status" = ok ] || { echo "$status" >&2; exit 1; }
-exec cat <&3' timmy-auth "$token"
+exec cat <&3'
 HELPER
 chmod 700 "$authdir/docker-credential-timmy-host"
 DOCKER_CONFIG="$authdir" PATH="$authdir:$PATH" buildctl "$@"

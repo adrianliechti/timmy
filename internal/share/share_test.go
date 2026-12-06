@@ -201,3 +201,61 @@ func TestOwners(t *testing.T) {
 		t.Fatalf("file on the host: %v, %v", info, err)
 	}
 }
+
+// A share is of the directory that has the name when it is opened, also
+// while an earlier share holds the directory that had it before.
+func TestDirectoryReplaced(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "d")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	first, err := Open(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := second.FS.Stat("new"); err != nil {
+		t.Fatalf("the later share is of the directory that was replaced: %v", err)
+	}
+	if _, err := first.FS.Stat("new"); err == nil {
+		t.Fatal("the earlier share is of the new directory")
+	}
+}
+
+// The owner that a guest gives a file share is the file's for the next
+// share of it too.
+func TestFileOwnerKept(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(source, []byte("value"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := uint32(70), uint32(71)
+	for i, want := range [][2]uint32{{0, 0}, {70, 71}} {
+		s, err := Open(source, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := s.FS.Stat("file")
+		if err != nil || [2]uint32{a.UID, a.GID} != want {
+			t.Fatalf("share %d: owner %d:%d, want %v: %v", i, a.UID, a.GID, want, err)
+		}
+		if err := s.FS.SetAttr("file", nil, virtiofs.SetAttr{UID: &uid, GID: &gid}); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+	}
+}

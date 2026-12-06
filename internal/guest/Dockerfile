@@ -15,10 +15,12 @@ ARG ALPINE_IMAGE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e08478660210859
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG DEBIAN_SNAPSHOT=20261130T000000Z
 
-# The guest scripts need bash for /dev/tcp, curl for the credential helper
-# and GNU tar to unpack image file systems. run --init mounts the static tini
-# into the container, where it runs with whatever libraries the image has or
-# lacks. The rest is what they need.
+# The guest scripts are bash's, and GNU tar unpacks image file systems. run
+# --init mounts the static tini into the container, where it runs with
+# whatever libraries the image has or lacks. curl was the credential
+# helper's, which talks to the host through kwbox now: it and the libraries
+# that only it needs can go when the image is next built. The rest is what
+# the others need.
 ARG APK_PACKAGES="bash=5.3.9-r1 curl=8.23.0-r0 tar=1.35-r5 tini-static=0.19.0-r3 \
     acl-libs=2.3.2-r1 brotli-libs=1.2.1-r0 c-ares=1.34.9-r0 libcurl=8.23.0-r0 \
     libidn2=2.3.8-r0 libncursesw=6.6_p20260516-r0 libpsl=0.21.5-r3 libunistring=1.4.2-r0 \

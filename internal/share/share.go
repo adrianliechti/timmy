@@ -4,12 +4,10 @@ package share
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"github.com/adrianliechti/roomette/virtiofs"
 )
@@ -39,7 +37,9 @@ type Share struct {
 // the next container of the same project. A later process finds the files to
 // be root's again.
 type source struct {
-	path string
+	// info is the directory as it was when dir was opened: another
+	// directory may have its name since.
+	info os.FileInfo
 	// dir serves the shares that are open. While there are none it is
 	// closed, which removes the files that stood for the guests' sockets
 	// and FIFOs, and owners holds what it kept of owners.
@@ -51,7 +51,20 @@ type source struct {
 var (
 	mu      sync.Mutex
 	sources = map[string]*source{}
+	// fileOwners is the owner that guests gave a file that is a share by
+	// itself, kept like a directory's owners.
+	fileOwners = map[string]virtiofs.Owner{}
 )
+
+// sourceKey is what a source is kept under: two names for one directory or
+// file share its owners.
+func sourceKey(name string) string {
+	if resolved, err := filepath.EvalSymlinks(name); err == nil {
+		name = resolved
+	}
+	key, _ := filepath.Abs(name)
+	return key
+}
 
 // Open returns a share of a host directory or regular file. Close it after
 // the guest has stopped.
@@ -62,7 +75,7 @@ func Open(name string, readonly bool) (*Share, error) {
 	}
 	switch {
 	case info.IsDir():
-		return openDir(name, readonly)
+		return openDir(name, info, readonly)
 	case info.Mode().IsRegular():
 		flag := os.O_RDWR
 		if readonly {
@@ -72,7 +85,7 @@ func Open(name string, readonly bool) (*Share, error) {
 		if err != nil {
 			return nil, err
 		}
-		s := &Share{FS: &single{f: f}, file: f}
+		s := &Share{FS: &single{f: f, key: sourceKey(name)}, file: f}
 		if readonly {
 			s.FS = virtiofs.ReadOnlyFS(s.FS)
 		}
@@ -81,17 +94,15 @@ func Open(name string, readonly bool) (*Share, error) {
 	return nil, fmt.Errorf("volume source %q must be a directory or regular file", name)
 }
 
-func openDir(name string, readonly bool) (*Share, error) {
-	// Two names for one directory share its owners.
-	key := name
-	if resolved, err := filepath.EvalSymlinks(name); err == nil {
-		key, _ = filepath.Abs(resolved)
-	}
+func openDir(name string, info os.FileInfo, readonly bool) (*Share, error) {
+	key := sourceKey(name)
 	mu.Lock()
 	defer mu.Unlock()
 	src := sources[key]
-	if src == nil {
-		src = &source{path: key}
+	if src == nil || !os.SameFile(src.info, info) {
+		// New, or another directory has the name now: the one that was
+		// open stays with the shares that have it.
+		src = &source{info: info}
 		sources[key] = src
 	}
 	if src.dir == nil {
@@ -152,9 +163,8 @@ func (s *Share) Close() error {
 // "file", is the host's file. It holds the file open, so the container keeps
 // the file that it was given, whatever takes its name on the host.
 type single struct {
-	f     *os.File
-	mu    sync.Mutex
-	owner virtiofs.Owner
+	f   *os.File
+	key string // what the file's owner is kept under (fileOwners)
 }
 
 const entry = "file"
@@ -164,9 +174,9 @@ func (s *single) attr() (virtiofs.Attr, error) {
 	if err != nil {
 		return virtiofs.Attr{}, err
 	}
-	s.mu.Lock()
-	owner := s.owner
-	s.mu.Unlock()
+	mu.Lock()
+	owner := fileOwners[s.key]
+	mu.Unlock()
 	t := info.ModTime()
 	return virtiofs.Attr{Mode: virtiofs.Mode(info.Mode()), UID: owner.UID, GID: owner.GID, Size: uint64(info.Size()),
 		Atime: t, Mtime: t, Ctime: t}, nil
@@ -215,26 +225,18 @@ func (s *single) SetAttr(name string, _ virtiofs.File, set virtiofs.SetAttr) err
 			return err
 		}
 	}
-	if set.Atime != nil || set.Mtime != nil {
-		var atime, mtime time.Time
-		if set.Atime != nil {
-			atime = *set.Atime
-		}
-		if set.Mtime != nil {
-			mtime = *set.Mtime
-		}
-		if err := os.Chtimes(s.f.Name(), atime, mtime); err != nil {
-			return err
-		}
-	}
-	s.mu.Lock()
+	// The file's times are not changed: the host has no way to set them
+	// through an open file, and the name may be another file's by now.
+	mu.Lock()
+	owner := fileOwners[s.key]
 	if set.UID != nil {
-		s.owner.UID = *set.UID
+		owner.UID = *set.UID
 	}
 	if set.GID != nil {
-		s.owner.GID = *set.GID
+		owner.GID = *set.GID
 	}
-	s.mu.Unlock()
+	fileOwners[s.key] = owner
+	mu.Unlock()
 	return nil
 }
 
@@ -263,5 +265,3 @@ func (o opened) WriteAt(p []byte, off int64) (int, error) { return o.s.f.WriteAt
 func (o opened) Sync() error                              { return o.s.f.Sync() }
 func (o opened) Close() error                             { return nil }
 func (o opened) Stat() (virtiofs.Attr, error)             { return o.s.attr() }
-
-var _ io.ReaderAt = opened{}

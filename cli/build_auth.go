@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"time"
 
@@ -37,7 +36,9 @@ func attachBuildAuth(ctx context.Context, sockets *vsock.Device, files map[strin
 			}
 			go func() {
 				defer c.Close()
-				c.SetDeadline(time.Now().Add(15 * time.Second))
+				// For the request alone: looking the credentials up may
+				// take as long as a person takes to unlock a keychain.
+				c.SetReadDeadline(time.Now().Add(15 * time.Second))
 				serveBuildCredential(ctx, c, token, authn.DefaultKeychain)
 			}()
 		}
@@ -95,5 +96,3 @@ func buildCredential(ctx context.Context, keychain authn.Keychain, host string) 
 	}
 	return cred, nil
 }
-
-var _ net.Listener = (*vsock.Listener)(nil)
