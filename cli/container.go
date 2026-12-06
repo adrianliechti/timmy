@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/roomette"
+	"github.com/adrianliechti/roomette/vsock"
 	"github.com/adrianliechti/timmy/internal/share"
 	"github.com/gofrs/flock"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -34,6 +35,11 @@ import (
 
 //go:embed container.sh
 var containerScript string
+
+// volumeTimeout is for how long a guest's kernel trusts what the host said
+// about a file of a volume before it asks again. What the host's programs or
+// another container change shows up within that time.
+const volumeTimeout = time.Second
 
 func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	var tty terminal
@@ -50,13 +56,18 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err = os.MkdirAll(state, 0700); err != nil {
 		return err
 	}
-	// Keep the Ethernet link draining while the guest streams close on cancellation.
-	// Their final TCP packets still pass through the virtual switch.
+	// The network is the container's own: its way out, its published ports
+	// and what other services reach it by. A container that is asked to
+	// stop keeps it for its grace period.
 	netw, err := roomette.NewNetwork(context.WithoutCancel(ctx))
 	if err != nil {
 		return err
 	}
 	defer netw.Close()
+	// The host and the guest's scripts talk over streams of their own, with
+	// no address and no network between them.
+	sockets := vsock.New()
+	defer sockets.Close()
 	for _, port := range o.ports {
 		if err = netw.Publish(port.protocol, port.address, port.guest); err != nil {
 			return err
@@ -126,7 +137,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		guestCtx = context.WithoutCancel(ctx)
 	}
 	serviceCtx, stop := context.WithCancelCause(guestCtx)
-	services := guestServices{ctx: serviceCtx, cancel: stop, network: netw, started: o.started}
+	services := guestServices{ctx: serviceCtx, cancel: stop, sockets: sockets, started: o.started}
 	defer func() { stop(nil); services.close() }()
 	if o.stopGrace > 0 {
 		signal := cmp.Or(o.stopSignal, config.Config.StopSignal, "SIGTERM")
@@ -144,13 +155,12 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		defer release()
 	}
 	files := initFiles()
-	files["timmy-job"] = []byte("exec /bin/bash /run/kw-lower/timmy-container\n")
 	var setup strings.Builder
 	if len(o.hosts) > 0 {
 		files["timmy-hosts"] = []byte(strings.Join(o.hosts, "\n") + "\n")
 		setup.WriteString("cat /run/kw-lower/timmy-hosts >>/etc/hosts\n")
 	}
-	status, err := services.attachOutput(cmd.Stdout, cmd.Stderr, &setup)
+	status, err := services.attachOutput(cmd.Stdout, cmd.Stderr)
 	if err != nil {
 		return err
 	}
@@ -167,12 +177,16 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	files["timmy-spec"] = data
 	files["timmy-container"] = []byte("set -eu\n" + setup.String() + containerScript)
+	// The script runs with its streams to the host open, as the file
+	// descriptors that it uses them by.
+	files["timmy-job"] = []byte("exec kwbox vsock open " + strings.Join(services.streams, " ") + " -- /bin/bash /run/kw-lower/timmy-container\n")
 	log, err := os.Create(filepath.Join(tmp, "boot.log"))
 	if err != nil {
 		return err
 	}
 	defer log.Close()
-	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, InitFiles: files})
+	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Sockets: sockets,
+		Shares: services.mounts, InitFiles: files})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
 	}
@@ -383,8 +397,14 @@ func mountTargets(o runOptions) []string {
 type guestServices struct {
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
-	network *roomette.Network
+	sockets *vsock.Device
+	// streams is what the guest's script has open when it starts: file
+	// descriptors that are streams to ports of the host ("3=1024").
+	streams []string
 	pending []<-chan error
+	// mounts is the volumes as the guest's shares, and shares what serves
+	// them.
+	mounts  []roomette.Share
 	shares  []*share.Share
 	volumes []*flock.Flock // The locks of the named volumes, shared with other containers.
 	started func()         // Called when the guest reports the container's process.
@@ -455,17 +475,15 @@ func (s *guestServices) close() {
 	}
 }
 
-// Each gateway listener accepts once, during guest setup, before crun starts.
-func (s *guestServices) start(serve func(net.Conn) error) (string, <-chan error, error) {
-	ln, err := s.network.Listen(0)
+// start gives the guest's script a stream to the host as file descriptor fd,
+// which serve has the host's end of. The guest opens it once, before the
+// script runs.
+func (s *guestServices) start(fd int, serve func(net.Conn) error) (<-chan error, error) {
+	ln, err := s.sockets.Listen(0)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	_, port, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		ln.Close()
-		return "", nil, err
-	}
+	s.streams = append(s.streams, fmt.Sprintf("%d=%d", fd, ln.Port()))
 	done := make(chan error, 1)
 	s.pending = append(s.pending, done)
 	go func() {
@@ -483,7 +501,7 @@ func (s *guestServices) start(serve func(net.Conn) error) (string, <-chan error,
 		defer unhook()
 		done <- serve(c)
 	}()
-	return port, done, nil
+	return done, nil
 }
 
 // mountFiles gives the container files with content of their own. They come
@@ -532,17 +550,13 @@ func (services *guestServices) mountVolumes(state, archive string, volumes []vol
 				return fmt.Errorf("fill volume %s: %w", v.source, err)
 			}
 		}
-		port, _, err := services.start(s.Serve)
-		if err != nil {
-			return err
-		}
-		dir := fmt.Sprintf("/run/timmy-volume-%d", i)
-		opts := "trans=tcp,version=9p2000.L,cache=none,noxattr,access=client,msize=65536,port=" + port
+		tag, dir := fmt.Sprintf("volume%d", i), fmt.Sprintf("/run/timmy-volume-%d", i)
+		services.mounts = append(services.mounts, roomette.Share{Tag: tag, FS: s.FS, Timeout: volumeTimeout})
 		mode := "rw"
 		if v.readonly {
 			mode = "ro"
 		}
-		fmt.Fprintf(setup, "mkdir -p %s\nmount -t 9p -o %s,%s %s %s\n", dir, opts, mode, roomette.GatewayIP, dir)
+		fmt.Fprintf(setup, "mkdir -p %s\nmount -t virtiofs -o %s %s %s\n", dir, mode, tag, dir)
 		if s.FileMount() {
 			dir += "/file"
 		}
@@ -566,9 +580,9 @@ func (w *sharedWriter) Write(data []byte) (int, error) {
 	return w.dst.Write(data)
 }
 
-// The guest waits for an acknowledgement before powering down. This keeps
-// the network alive until the last bytes of both output streams reach the host.
-func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Builder) (<-chan error, error) {
+// The guest waits for an acknowledgement before powering down, which it gets
+// when the last bytes of both output streams have reached the host.
+func (s *guestServices) attachOutput(stdout, stderr io.Writer) (<-chan error, error) {
 	// As with os/exec, a caller can collect both streams in one bytes.Buffer.
 	if reflect.ValueOf(stdout).Comparable() && stdout == stderr {
 		stdout = &sharedWriter{dst: stdout}
@@ -576,15 +590,14 @@ func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Bu
 	}
 	var outputDone []<-chan error
 	for i, w := range []io.Writer{stdout, stderr} {
-		port, done, err := s.start(func(c net.Conn) error { _, err := io.Copy(w, c); return err })
+		done, err := s.start(3+i, func(c net.Conn) error { _, err := io.Copy(w, c); return err })
 		if err != nil {
 			return nil, err
 		}
 		outputDone = append(outputDone, done)
-		fmt.Fprintf(setup, "exec %d<>/dev/tcp/%s/%s\n", 3+i, roomette.GatewayIP, port)
 	}
 
-	port, status, err := s.start(func(c net.Conn) error {
+	status, err := s.start(5, func(c net.Conn) error {
 		// The guest says START once the container's process exists, unless
 		// that has ended by then, and EXIT with its status in any case.
 		var code int
@@ -632,6 +645,5 @@ func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Bu
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(setup, "exec 5<>/dev/tcp/%s/%s\n", roomette.GatewayIP, port)
 	return status, nil
 }

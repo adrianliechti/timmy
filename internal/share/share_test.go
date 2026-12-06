@@ -4,11 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/hugelgupf/p9/linux"
-	"github.com/hugelgupf/p9/p9"
+	"github.com/adrianliechti/roomette/virtiofs"
 )
 
 func TestFileExport(t *testing.T) {
@@ -21,24 +19,30 @@ func TestFileExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	root, _ := s.Attach()
-	if _, _, err = root.Walk([]string{".."}); err == nil {
-		t.Fatal("walked above the export")
+	if !s.FileMount() {
+		t.Fatal("a file's share is not a file mount")
 	}
-	if _, _, err = root.Walk([]string{"config"}); err == nil {
-		t.Fatal("export exposed host parent")
+	for _, name := range []string{"..", "config", "file/x"} {
+		if _, err := s.FS.Stat(name); err == nil {
+			t.Fatalf("the share has %q", name)
+		}
 	}
-	_, f, err := root.Walk([]string{"file"})
-	if err != nil {
-		t.Fatal(err)
+	entries, err := s.FS.ReadDir(".")
+	if err != nil || len(entries) != 1 || entries[0].Name != "file" {
+		t.Fatalf("entries: %v, %v", entries, err)
 	}
-	if _, _, err = f.Open(p9.ReadWrite); !errors.Is(err, linux.EROFS) {
+	if a, err := s.FS.Stat("file"); err != nil || a.Size != 5 || a.Mode&virtiofs.ModeType != virtiofs.ModeRegular {
+		t.Fatalf("attributes: %+v, %v", a, err)
+	}
+	if _, err = s.FS.Open("file", virtiofs.ReadWrite); !errors.Is(err, virtiofs.EROFS) {
 		t.Fatalf("rw open: %v", err)
 	}
-	if err = f.SetAttr(p9.SetAttrMask{Size: true}, p9.SetAttr{}); !errors.Is(err, linux.EROFS) {
+	size := uint64(0)
+	if err = s.FS.SetAttr("file", nil, virtiofs.SetAttr{Size: &size}); !errors.Is(err, virtiofs.EROFS) {
 		t.Fatalf("truncate: %v", err)
 	}
-	if _, _, err = f.Open(p9.ReadOnly); err != nil {
+	f, err := s.FS.Open("file", virtiofs.ReadOnly)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(source, []byte("fresh"), 0600); err != nil {
@@ -47,6 +51,34 @@ func TestFileExport(t *testing.T) {
 	b := make([]byte, 5)
 	if _, err = f.ReadAt(b, 0); err != nil || string(b) != "fresh" {
 		t.Fatalf("live read: %q (%v)", b, err)
+	}
+
+	// A writable file is written, truncated and given an owner, and gets
+	// no neighbours.
+	w, err := Open(source, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	f, err = w.FS.Open("file", virtiofs.ReadWrite|virtiofs.Truncate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("written"), 0); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(70)
+	if err := w.FS.SetAttr("file", nil, virtiofs.SetAttr{UID: &uid}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := w.FS.Stat("file"); err != nil || a.UID != 70 || a.Size != 7 {
+		t.Fatalf("attributes after a write: %+v, %v", a, err)
+	}
+	if b, err := os.ReadFile(source); err != nil || string(b) != "written" {
+		t.Fatalf("the host's file: %q (%v)", b, err)
+	}
+	if _, err := w.FS.Create("other", virtiofs.WriteOnly, 0644, virtiofs.Owner{}); !errors.Is(err, virtiofs.EROFS) {
+		t.Fatalf("create beside the file: %v", err)
 	}
 }
 
@@ -64,8 +96,10 @@ func TestDirectoryExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	root, _ := s.Attach()
-	f, id, _, err := root.Create("temp", p9.ReadWrite, 0644, 0, 0)
+	if s.FileMount() {
+		t.Fatal("a directory's share is a file mount")
+	}
+	f, err := s.FS.Create("temp", virtiofs.ReadWrite, 0644, virtiofs.Owner{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,12 +107,8 @@ func TestDirectoryExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if err = root.RenameAt("temp", root, "result"); err != nil {
+	if err = s.FS.Rename("temp", "result", 0); err != nil {
 		t.Fatal(err)
-	}
-	ids, _, err := root.Walk([]string{"result"})
-	if err != nil || ids[0] != id {
-		t.Fatalf("renamed identity: %v (%v)", ids, err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "result"))
 	if err != nil || string(b) != "changed" {
@@ -87,8 +117,11 @@ func TestDirectoryExport(t *testing.T) {
 	if err = os.Symlink("..", filepath.Join(dir, "outside")); err != nil {
 		t.Skipf("creating symlink: %v", err)
 	}
-	if _, _, err = root.Walk([]string{"outside", "private"}); err == nil {
-		t.Fatal("walk escaped the export through a symlink")
+	if _, err = s.FS.Stat("outside/private"); err == nil {
+		t.Fatal("the share reaches the host through a symlink")
+	}
+	if _, err = s.FS.Open("outside/private", virtiofs.ReadOnly); err == nil {
+		t.Fatal("the share opens a host file through a symlink")
 	}
 }
 
@@ -100,84 +133,68 @@ func TestOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	root, _ := s.Attach()
-	owner := func(root p9.File, names ...string) [2]uint32 {
+	owner := func(fs virtiofs.FS, name string) [2]uint32 {
 		t.Helper()
-		_, f, err := root.Walk(names)
+		a, err := fs.Stat(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, mask, attr, err := f.GetAttr(p9.AttrMaskAll)
-		if err != nil || !mask.UID || !mask.GID {
-			t.Fatalf("attributes of %v: %v", names, err)
-		}
-		return [2]uint32{uint32(attr.UID), uint32(attr.GID)}
+		return [2]uint32{a.UID, a.GID}
 	}
-	if _, err := root.Mkdir("before", 0755, p9.NoUID, 0); err != nil {
+	root, user := virtiofs.Owner{}, virtiofs.Owner{UID: 70, GID: 70}
+	if err := s.FS.Mkdir("before", 0755, root); err != nil {
 		t.Fatal(err)
 	}
 	// As a database image does: take the directory, then write to it as
 	// the user that owns it now.
-	if err := root.SetAttr(p9.SetAttrMask{UID: true}, p9.SetAttr{UID: 70}); err != nil {
+	uid := uint32(70)
+	if err := s.FS.SetAttr(".", nil, virtiofs.SetAttr{UID: &uid}); err != nil {
 		t.Fatalf("chown: %v", err)
 	}
-	if _, err := root.Mkdir("base", 0700, p9.NoUID, 70); err != nil {
+	if err := s.FS.Mkdir("base", 0700, user); err != nil {
 		t.Fatal(err)
 	}
-	_, base, _ := root.Walk([]string{"base"})
-	f, _, _, err := base.Create("version", p9.ReadWrite, 0600, p9.NoUID, 70)
+	f, err := s.FS.Create("base/version", virtiofs.ReadWrite, 0600, user)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
-	if _, err := base.Symlink("version", "current", p9.NoUID, p9.NoGID); err != nil {
-		t.Skipf("creating symlink: %v", err)
-	}
-	for name, want := range map[string][2]uint32{"": {70, 0}, "before": {0, 0}, "base": {70, 70}, "base/version": {70, 70}, "base/current": {70, 70}} {
-		var names []string
-		if name != "" {
-			names = strings.Split(name, "/")
-		}
-		if got := owner(root, names...); got != want {
+	for name, want := range map[string][2]uint32{".": {70, 0}, "before": {0, 0}, "base": {70, 70}, "base/version": {70, 70}} {
+		if got := owner(s.FS, name); got != want {
 			t.Errorf("owner of %q: %v, want %v", name, got, want)
 		}
 	}
-	// An owner moves with its file and goes with it.
-	_, version, _ := base.Walk([]string{"version"})
-	if err := version.SetAttr(p9.SetAttrMask{UID: true, GID: true}, p9.SetAttr{UID: 1000, GID: 100}); err != nil {
+	// An owner moves with its file.
+	s.Own("base/version", 1000, 100)
+	if err := s.FS.Rename("base", "data", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.RenameAt("base", root, "data"); err != nil {
-		t.Fatal(err)
-	}
-	if got := owner(root, "data", "version"); got != [2]uint32{1000, 100} {
+	if got := owner(s.FS, "data/version"); got != [2]uint32{1000, 100} {
 		t.Fatalf("owner after a rename: %v", got)
 	}
-	// Another container that mounts the directory sees the same owners.
+	// Another container that mounts the directory sees the same owners,
+	// and changes none if its mount is read-only.
 	again, err := Open(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer again.Close()
-	second, _ := again.Attach()
-	if got := owner(second, "data"); got != [2]uint32{70, 70} {
+	if got := owner(again.FS, "data"); got != [2]uint32{70, 70} {
 		t.Fatalf("owner in a second share: %v", got)
 	}
-	if err := second.SetAttr(p9.SetAttrMask{UID: true}, p9.SetAttr{}); !errors.Is(err, linux.EROFS) {
+	if err := again.FS.SetAttr(".", nil, virtiofs.SetAttr{UID: &uid}); !errors.Is(err, virtiofs.EROFS) {
 		t.Fatalf("chown in a read-only share: %v", err)
 	}
-	_, data, _ := root.Walk([]string{"data"})
-	if err := data.UnlinkAt("version", 0); err != nil {
-		t.Fatal(err)
-	}
-	f, _, _, err = data.Create("version", p9.ReadWrite, 0600, p9.NoUID, p9.NoGID)
+	// A container of the project that starts when the others have ended
+	// finds the owners too.
+	s.Close()
+	again.Close()
+	later, err := Open(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
-	if got := owner(root, "data", "version"); got != [2]uint32{70, 70} {
-		t.Fatalf("owner of a file that replaces another: %v", got)
+	defer later.Close()
+	if got := owner(later.FS, "data/version"); got != [2]uint32{1000, 100} {
+		t.Fatalf("owner in a later share: %v", got)
 	}
 	// On the host nothing changed hands.
 	if info, err := os.Stat(filepath.Join(dir, "data", "version")); err != nil || info.Mode().Perm() != 0600 {
