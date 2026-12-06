@@ -17,14 +17,9 @@ ARG DEBIAN_SNAPSHOT=20261130T000000Z
 
 # The guest scripts are bash's, and GNU tar unpacks image file systems. run
 # --init mounts the static tini into the container, where it runs with
-# whatever libraries the image has or lacks. curl was the credential
-# helper's, which talks to the host through kwbox now: it and the libraries
-# that only it needs can go when the image is next built. The rest is what
-# the others need.
-ARG APK_PACKAGES="bash=5.3.9-r1 curl=8.23.0-r0 tar=1.35-r5 tini-static=0.19.0-r3 \
-    acl-libs=2.3.2-r1 brotli-libs=1.2.1-r0 c-ares=1.34.9-r0 libcurl=8.23.0-r0 \
-    libidn2=2.3.8-r0 libncursesw=6.6_p20260516-r0 libpsl=0.21.5-r3 libunistring=1.4.2-r0 \
-    ncurses-terminfo-base=6.6_p20260516-r0 nghttp2-libs=1.70.0-r0 readline=8.3.3-r1 zstd-libs=1.6.0-r1"
+# whatever libraries the image has or lacks. The rest is what they need.
+ARG APK_PACKAGES="bash=5.3.9-r1 tar=1.35-r5 tini-static=0.19.0-r3 \
+    acl-libs=2.3.2-r1 libncursesw=6.6_p20260516-r0 ncurses-terminfo-base=6.6_p20260516-r0 readline=8.3.3-r1"
 
 # 2026-01-01, the time of every file of the image.
 ARG SOURCE_DATE_EPOCH=1767225600
