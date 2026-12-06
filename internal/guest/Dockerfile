@@ -1,14 +1,13 @@
 # syntax=docker/dockerfile:1
 # check=skip=FromPlatformFlagConstDisallowed
-# timmy's guest image: cli/assets/guest.erofs, the read-only root that
-# Roomette mounts for builds and runs. build.sh runs this build with Docker
-# and writes the image and its checksum to cli/assets.
+# timmy's guest image: guest.erofs, the read-only root that Roomette mounts
+# for builds and runs. build.sh runs this build with Docker, compresses the
+# image and writes it and its checksum to cli/assets.
 #
 # The root is the official Alpine image with the packages below, and the
 # release binaries of BuildKit and crun. Debian from snapshot.debian.org
-# strips the binaries and makes the image: Alpine's mkfs.erofs cannot
-# compress with zstd. Everything is pinned and every file gets the same
-# time, so a rebuild makes the same image. Alpine keeps only the latest
+# strips the binaries and makes the image. Everything is pinned and no file
+# is newer than SOURCE_DATE_EPOCH, so a rebuild makes the same image. Alpine keeps only the latest
 # version of a package: once one of these is updated, the build fails until
 # APK_PACKAGES names the new versions.
 
@@ -57,14 +56,14 @@ COPY --from=binaries /out/ /usr/local/bin/
 RUN echo loop >/usr/lib/kw-distro && \
     echo alpine-3.24.4-buildkit-0.32.2-crun-1.31-tini >/usr/lib/kw-image
 
-# mkfs.erofs reads the root in place, with its owners and modes. Level 19
-# with 1 MiB clusters gives the smallest image, 8 percent below level 15,
-# and a guest starts no slower from it. One worker, the fixed time and the
-# fixed UUID make the image depend on its files alone.
+# mkfs.erofs reads the root in place, with its owners and modes. The image
+# is not compressed: the guest's kernel reads it as it is, and timmy keeps
+# it compressed on the host. One worker, the fixed time and the fixed UUID
+# make the image depend on its files alone.
 FROM tools AS erofs
 ARG SOURCE_DATE_EPOCH
 RUN --mount=type=bind,from=rootfs,target=/rootfs \
-    mkfs.erofs --quiet --workers=1 -zzstd,level=19 -C1048576 -Efragments,dedupe -L kwroot \
+    mkfs.erofs --quiet --workers=1 -L kwroot \
         -T"$SOURCE_DATE_EPOCH" -U6c6f6f70-646f-636b-6572-677565737400 /guest.erofs /rootfs && \
     fsck.erofs /guest.erofs
 

@@ -19,5 +19,4 @@ finish() {
 }
 trap finish EXIT
 /usr/lib/kw/rc
-/usr/lib/kw/net
 /bin/sh /run/kw-lower/timmy-job

@@ -155,7 +155,7 @@ Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pull
 
 Run `task roomette:local` to build `./timmy` with the Roomette module in your Go workspace. For a new workspace, put the checkout in `../roomette`. The local Go workspace also applies to `go build` and `go test`. Use `task roomette:download` to update and build the published module, or `GOWORK=off` for an individual command.
 
-Set `ROOMETTE_KERNEL` to load a specific kernel file, `ROOMETTE_DIR` to load it from a Roomette checkout, or `ROOMETTE_DISTRO` to supply a guest root disk.
+Set `ROOMETTE_KERNEL` to load a specific kernel file, `ROOMETTE_DIR` to load it from a Roomette checkout, or `ROOMETTE_DISTRO` to supply a guest root disk: an image as it is, or one compressed as `internal/guest/build.sh` makes it.
 
 To embed the CLI, import `github.com/adrianliechti/timmy/cli` and call `(cli.Command{Name: "mytool container"}).Run(ctx, args)`.
 
