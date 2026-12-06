@@ -22,6 +22,8 @@ Builds, runs, and pulls default to `linux/arm64`. Use `--arch amd64` or `--platf
 
 A container reaches what listens on the host's own loopback as `host.containers.internal`, for example a server on port 4242 at `http://host.containers.internal:4242`. `host.docker.internal` is another name for it.
 
+Behind a company's proxy, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's names and addresses to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. Containers and `RUN` instructions keep their images' own certificates.
+
 `--volume` and `--mount` mount a host directory or a named volume into the container, and `--tmpfs` a file system in memory. `--read-only` keeps the container from changing the files of its image, except below the volumes that the image declares. Each of those starts as a copy in memory of the image's files there. `--init` starts the command under tini, which passes signals on to it and reaps the processes that end. `--hostname` names the container, and `--add-host` adds a name to its `/etc/hosts`, where `host-gateway` is the host.
 
 ```sh
@@ -151,7 +153,7 @@ Named volumes are [volumes](#volumes) named after the project and the volume, su
 
 ## Development
 
-Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pulls OCI images, BuildKit builds them, and `crun` starts their processes. Roomette’s kernel picks the guest CPU from each program’s ELF header, so `linux/arm64` and `linux/amd64` images run on its AArch64 and x86-64 CPUs without an emulator in the guest. x86-64 support is experimental in Roomette and covers baseline and v2 programs, not those that require the full v3 or v4 level.
+Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pulls OCI images, BuildKit builds them, and `crun` starts their processes. Roomette’s kernel picks the guest CPU from each program’s ELF header, so `linux/arm64` and `linux/amd64` images run on its AArch64 and x86-64 CPUs without an emulator in the guest. x86-64 programs run up to the x86-64-v3 level (AVX2), and v4 (AVX-512) ones with `ROOMETTE_X64_LEVEL=v4`. arm64 programs may use SVE.
 
 Run `task roomette:local` to build `./timmy` with the Roomette module in your Go workspace. For a new workspace, put the checkout in `../roomette`. The local Go workspace also applies to `go build` and `go test`. Use `task roomette:download` to update and build the published module, or `GOWORK=off` for an individual command.
 

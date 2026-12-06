@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/adrianliechti/roomette"
 	"github.com/distribution/reference"
 	"github.com/spf13/pflag"
 )
@@ -156,6 +157,12 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		}
 	}
 	b.Build = []string{"build", "--frontend", "dockerfile.v0", "--progress", "plain", "--local", "context=/run/timmy-context", "--local", "dockerfile=" + dockerfileDir, "--opt", "platform=" + strings.Join(wanted, ",")}
+	// The host's proxy servers, for RUN instructions: BuildKit's predefined
+	// arguments, which images do not keep. A --build-arg of the same name
+	// comes later and wins.
+	for _, kv := range roomette.Proxies(os.Environ()) {
+		b.Build = append(b.Build, "--opt", "build-arg:"+kv)
+	}
 	for _, arg := range *buildArgs {
 		key, _, hasValue := strings.Cut(arg, "=")
 		if key == "" {

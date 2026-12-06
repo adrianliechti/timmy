@@ -3,7 +3,7 @@ module github.com/adrianliechti/timmy
 go 1.27.4
 
 require (
-	github.com/adrianliechti/roomette v0.0.0-20261206111343-32dd5c78df39
+	github.com/adrianliechti/roomette v0.0.0-20261206225357-0ef0d4ff94e4
 	github.com/compose-spec/compose-go/v2 v2.17.0
 	github.com/containerd/console v1.0.5
 	github.com/distribution/reference v0.6.0

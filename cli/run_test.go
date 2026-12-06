@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
@@ -43,6 +44,13 @@ func TestRunEnvironment(t *testing.T) {
 	if err := os.Unsetenv("TIMMY_ENV_MISSING"); err != nil {
 		t.Fatal(err)
 	}
+	// The host's proxy server, which the image's setting overrides.
+	for _, name := range []string{"http", "https", "ftp", "all", "no"} {
+		t.Setenv(name+"_proxy", "")
+		t.Setenv(strings.ToUpper(name)+"_PROXY", "")
+	}
+	t.Setenv("http_proxy", "http://127.0.0.1:3128")
+	proxies := roomette.Proxies(os.Environ())
 	dir := t.TempDir()
 	base := filepath.Join(dir, "base.env")
 	local := filepath.Join(dir, "local.env")
@@ -61,13 +69,15 @@ func TestRunEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := v1.Config{Env: []string{"PATH=/bin", "MODE=image", "TIMMY_ENV_EMPTY=image", "TIMMY_ENV_MISSING=image", "KEEP=image"}}
+	c := v1.Config{Env: []string{"PATH=/bin", "MODE=image", "TIMMY_ENV_EMPTY=image", "TIMMY_ENV_MISSING=image", "KEEP=image", "HTTP_PROXY=http://image.example"}}
 	spec, err := containerSpec(c, o, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := slices.Sorted(slices.Values(spec.Process.Env))
-	want := []string{"EMPTY=", "FROM_FILE=second", "KEEP=image", "MODE=last, literal=$x", "PATH=/bin", "TERM=xterm", "TIMMY_ENV_EMPTY=", "TIMMY_ENV_HOST=from host"}
+	want := []string{"EMPTY=", "FROM_FILE=second", "HTTP_PROXY=http://image.example", "KEEP=image", "MODE=last, literal=$x", "PATH=/bin", "TERM=xterm", "TIMMY_ENV_EMPTY=", "TIMMY_ENV_HOST=from host",
+		"http_proxy=http://" + roomette.HostIP + ":3128", proxies[2], proxies[3]}
+	slices.Sort(want)
 	if !slices.Equal(got, want) || !slices.Equal(spec.Process.Args, []string{"env", "-e"}) {
 		t.Fatalf("container process got env %q and args %q", got, spec.Process.Args)
 	}

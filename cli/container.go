@@ -310,7 +310,7 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 		Root:     &specs.Root{Path: "rootfs", Readonly: o.readOnly},
 		Hostname: cmp.Or(o.hostname, "timmy"),
 		Process: &specs.Process{
-			Args: args, Env: containerEnv(c.Env, o.env, o.tty), Cwd: working, User: id,
+			Args: args, Env: containerEnv(append(roomette.Proxies(os.Environ()), c.Env...), o.env, o.tty), Cwd: working, User: id,
 			Capabilities:    capabilities,
 			NoNewPrivileges: true,
 		},
