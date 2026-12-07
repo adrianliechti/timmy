@@ -215,6 +215,7 @@ RUN --mount=type=cache,target=/cache ["/probe"]
 	t.Run("run", func(t *testing.T) { testGuestRun(t, tag) })
 	t.Run("stdio", func(t *testing.T) { testGuestStdio(t, tag) })
 	t.Run("publish-ports", func(t *testing.T) { testGuestPublish(t, tag) })
+	t.Run("localhost", func(t *testing.T) { testGuestLocalhost(t, tag) })
 	t.Run("compose", func(t *testing.T) { testGuestCompose(t, tag) })
 	slices.Sort(platforms)
 	if !slices.Equal(platforms, []string{"amd64", "arm64"}) {

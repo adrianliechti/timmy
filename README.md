@@ -20,9 +20,17 @@ timmy run --rm myapp:dev
 
 Builds, runs, and pulls default to `linux/arm64`. Use `--arch amd64` or `--platform linux/amd64` for AMD64. Containers run in the foreground and are removed on exit.
 
-A container reaches what listens on the host's own loopback as `host.containers.internal`, for example a server on port 4242 at `http://host.containers.internal:4242`. `host.docker.internal` is another name for it.
+A container shares the host's `localhost`, as one with the host's network does in Docker, for TCP and UDP, over `127.0.0.1` and `::1`. It reaches a server on port 4242 of the host at `http://localhost:4242`, and what it listens on is on the host's `localhost` at the same port, within about a second, also where it listens on its own loopback only. A port belongs to the side that listens on it: where both do, each side reaches its own, and a port that neither has is refused. For UDP the host has the ports that a program chose itself (below 32768).
 
-Behind a company's proxy, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's names and addresses to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. Containers and `RUN` instructions keep their images' own certificates.
+```sh
+timmy run --rm myapp:dev                   # its server on port 3000 is http://localhost:3000 on the host
+timmy run --rm -p 8080:80 nginx            # port 80 as http://localhost:8080, on all of the host's addresses
+timmy run --rm --network private myapp:dev # a localhost of its own
+```
+
+`--publish` gives a container's port another port, or all addresses of the host. A port below 1024 that the host does not let timmy open stays the container's: publish it at another. `--network private` gives the container a `localhost` of its own: the host reaches only its published ports, and it reaches the host's loopback by a name that `--add-host NAME:host-gateway` gives it.
+
+Behind a company's proxy, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's addresses, and for a service of `compose run` the names of the other services, to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. Containers and `RUN` instructions keep their images' own certificates.
 
 `--volume` and `--mount` mount a host directory or a named volume into the container, and `--tmpfs` a file system in memory. `--read-only` keeps the container from changing the files of its image, except below the volumes that the image declares. Each of those starts as a copy in memory of the image's files there. `--init` starts the command under tini, which passes signals on to it and reaps the processes that end. `--hostname` names the container, and `--add-host` adds a name to its `/etc/hosts`, where `host-gateway` is the host.
 
@@ -94,7 +102,7 @@ Press Ctrl-C to stop the services. Each gets its `stop_signal` and its `stop_gra
 
 `compose build`, `compose pull` and `compose images` build, pull and list the images of the services. `compose config` prints the Compose file as it is used. The files, `.env` and the options `--file`, `--project-name`, `--env-file` and `--profile` work as in Docker Compose.
 
-A service reaches another by its name, on the TCP ports that the other one declares with `expose` or `ports`, or its image with `EXPOSE`. Each service has an address of its own, so several can use the same port.
+The services of a project are on a network of their own, as in Docker Compose. A service reaches another by its name, on any port, over TCP and UDP, and each has an address of its own, so several can use the same port. The host reaches a service through the ports that it publishes with `ports`, and nothing else of the project. A service reaches the host's loopback by a name that it gives it with `extra_hosts`, such as `host.docker.internal:host-gateway`. A service with `network_mode: host` is not on the project's network: it shares the host's `localhost`, as a container of `run` does.
 
 ```yaml
 services:
@@ -141,10 +149,9 @@ One with `content`, or with the value of a variable named by `environment`, belo
 What differs from Docker Compose:
 
 - There is no detached mode, and no command to list, stop or enter the services of a running project.
-- Services share no network. Only the TCP ports that a service declares are forwarded to it from the others, and no UDP.
-- A connection to a declared port of a service that does not listen yet is accepted and then closed, instead of refused.
+- A project has one network. `networks` and their options are not read, but for the aliases that a service has there, which are names of the service.
 - Health checks do not run. A service that waits for another to be healthy starts as soon as that one has started.
-- Each service runs once: `scale` and `deploy` are ignored, as are `network_mode`, `privileged`, `cap_add` and `devices`.
+- Each service runs once: `scale` and `deploy` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
 - A config or secret that is `external` or has a driver is an error, and the `secrets` of a build are ignored.
 
 `init`, `read_only` and `tmpfs` work as `--init`, `--read-only` and `--tmpfs` of `run` do, and so does a volume of type `tmpfs`. A volume without a source is part of the container's own file system. When the service is `read_only`, it is a copy in memory of the image's files there, which the service can change.
