@@ -153,7 +153,7 @@ Named volumes are [volumes](#volumes) named after the project and the volume, su
 
 ## Development
 
-Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pulls OCI images, BuildKit builds them, and `crun` starts their processes. Roomette’s kernel picks the guest CPU from each program’s ELF header, so `linux/arm64` and `linux/amd64` images run on its AArch64 and x86-64 CPUs without an emulator in the guest. x86-64 programs run up to the x86-64-v3 level (AVX2), and v4 (AVX-512) ones with `ROOMETTE_X64_LEVEL=v4`. arm64 programs may use SVE.
+Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pulls OCI images, BuildKit builds them, and `crun` starts their processes. Roomette’s kernel picks the guest CPU from each program’s ELF header, so `linux/arm64` and `linux/amd64` images run on its AArch64 and x86-64 CPUs without an emulator in the guest. x86-64 programs run up to the x86-64-v3 level (AVX2), and on a host whose processor has AVX-512 up to x86-64-v4. arm64 programs may use SVE.
 
 Run `task roomette:local` to build `./timmy` with the Roomette module in your Go workspace. For a new workspace, put the checkout in `../roomette`. The local Go workspace also applies to `go build` and `go test`. Use `task roomette:download` to update and build the published module, or `GOWORK=off` for an individual command.
 
