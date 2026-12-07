@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +31,20 @@ func TestRunOptions(t *testing.T) {
 	if !slices.Equal(o.ports, []publishedPort{{"tcp", "0.0.0.0:8080", 80}, {"udp", "127.0.0.1:5353", 53}}) || !o.volumes[0].named || !o.volumes[1].readonly || !slices.Equal(o.command, []string{"-p", "--flag"}) {
 		t.Fatalf("%+v", o)
 	}
-	for _, args := range [][]string{{"-p", "8080:65536", "app"}, {"-p", "host:80:80", "app"}, {"-p", "1:2/sctp", "app"}, {"-v", "foo:data", "app"}, {"-v", "foo:/data", "-v", "bar:/data", "app"}} {
+	// The container's localhost is the host's unless it has a network of
+	// its own.
+	if !o.loopback {
+		t.Fatal("a container without --network does not share the host's localhost")
+	}
+	for network, shared := range map[string]bool{"host": true, "private": false} {
+		for _, flag := range []string{"--network", "--net"} {
+			if o, err := parseRun([]string{flag, network, "app"}, io.Discard, "timmy"); err != nil || o.loopback != shared {
+				t.Errorf("%s %s: %v, %v", flag, network, o.loopback, err)
+			}
+		}
+	}
+	for _, args := range [][]string{{"-p", "8080:65536", "app"}, {"-p", "host:80:80", "app"}, {"-p", "1:2/sctp", "app"}, {"-v", "foo:data", "app"}, {"-v", "foo:/data", "-v", "bar:/data", "app"},
+		{"--network", "bridge", "app"}, {"--network", "", "app"}} {
 		if _, err := parseRun(args, io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -199,7 +214,9 @@ func testGuestRun(t *testing.T, tag string) {
 }
 
 // On hosts that can bind loopback sockets, verify published host ports all
-// the way through to an actual TCP and UDP server inside the container.
+// the way through to an actual TCP and UDP server inside the container. The
+// container has a network of its own, so the published ports are the only
+// way to it.
 func testGuestPublish(t *testing.T, tag string) {
 	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
 	if errors.Is(err, os.ErrPermission) {
@@ -219,7 +236,7 @@ func testGuestPublish(t *testing.T, tag string) {
 	}
 	udpAddr := udp.LocalAddr().String()
 	udp.Close()
-	o, err := parseRun([]string{"-p", tcpAddr + ":8042", "-p", udpAddr + ":8043/udp", tag, "/probe", "serve"}, io.Discard, "timmy")
+	o, err := parseRun([]string{"--network", "private", "-p", tcpAddr + ":8042", "-p", udpAddr + ":8043/udp", tag, "/probe", "serve"}, io.Discard, "timmy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,5 +274,117 @@ func testGuestPublish(t *testing.T, tag string) {
 	}
 	if err = <-done; err != nil {
 		t.Fatalf("%v: %s", err, &logs)
+	}
+}
+
+// A container shares the host's localhost unless it has a network of its
+// own. The host reaches what the container listens on at its own 127.0.0.1,
+// TCP and UDP, at the same ports and with nothing published, and the
+// container reaches a server on the host's loopback at its own. With a
+// network of its own it does not.
+func testGuestLocalhost(t *testing.T, tag string) {
+	onHost, err := net.Listen("tcp4", "127.0.0.1:0")
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("host denies TCP listeners: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer onHost.Close()
+	go func() {
+		for {
+			conn, err := onHost.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				var request [4]byte
+				if _, err := io.ReadFull(conn, request[:]); err == nil && string(request[:]) == "ping" {
+					conn.Write([]byte("pong"))
+				}
+			}()
+		}
+	}()
+	// Ports that are free on the host for both, below the ones that a
+	// system gives to sockets which ask for none: a container's UDP port
+	// from there on is not shared.
+	var ports []string
+	for port := 21000 + rand.IntN(5000); len(ports) < 2 && port < 32768; port++ {
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		ln, err := net.Listen("tcp4", address)
+		if err != nil {
+			continue
+		}
+		conn, err := net.ListenPacket("udp4", address)
+		ln.Close()
+		if err != nil {
+			continue
+		}
+		conn.Close()
+		ports = append(ports, strconv.Itoa(port))
+	}
+	if len(ports) < 2 {
+		t.Fatal("no free ports on the host's loopback")
+	}
+	o, err := parseRun([]string{tag, "/probe", "serve", ports[0], ports[1]}, io.Discard, "timmy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	done := make(chan error, 1)
+	var logs bytes.Buffer
+	r, w := io.Pipe()
+	go func() {
+		err := (Command{Stdout: w, Stderr: &logs}).runContainer(ctx, o)
+		w.CloseWithError(err)
+		done <- err
+		close(done)
+	}()
+	defer func() { cancel(); r.Close(); <-done }()
+	var ready string
+	if _, err = fmt.Fscanln(r, &ready); err != nil || ready != "listening" {
+		t.Fatalf("starting guest: %q, %v", ready, err)
+	}
+	// The container's ports are the host's within about a second.
+	for _, endpoint := range []struct{ proto, port string }{{"tcp", ports[0]}, {"udp", ports[1]}} {
+		var reply [4]byte
+		var err error
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			var conn net.Conn
+			if conn, err = net.DialTimeout(endpoint.proto, net.JoinHostPort("127.0.0.1", endpoint.port), time.Second); err != nil {
+				continue
+			}
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err = conn.Write([]byte("ping")); err == nil {
+				_, err = io.ReadFull(conn, reply[:])
+			}
+			conn.Close()
+			if err == nil {
+				break
+			}
+		}
+		if err != nil || string(reply[:]) != "pong" {
+			t.Fatalf("%s on the host's localhost: %q (%v): %s", endpoint.proto, reply, err, &logs)
+		}
+	}
+	if err = <-done; err != nil {
+		t.Fatalf("%v: %s", err, &logs)
+	}
+	if conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", ports[0]), time.Second); err == nil {
+		conn.Close()
+		t.Errorf("port %s is still open on the host after the container", ports[0])
+	}
+
+	// The other direction.
+	address := onHost.Addr().String()
+	var stdout, stderr bytes.Buffer
+	if err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), []string{"run", tag, "/probe", "call", address}); err != nil || stdout.String() != "pong from "+address+"\n" {
+		t.Fatalf("the host's server from a container: %q, %v: %s", &stdout, err, &stderr)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), []string{"run", "--network", "private", tag, "/probe", "refused", address}); err != nil || stdout.String() != "refused at "+address+"\n" {
+		t.Fatalf("the host's server from a container with a network of its own: %q, %v: %s", &stdout, err, &stderr)
 	}
 }

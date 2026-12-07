@@ -1,5 +1,5 @@
-github.com/adrianliechti/roomette v0.0.0-20261207201122-7dfc47eb26a0 h1:Aog8pfps9zGo8TeyF8s69udY+7YCuFGvgHZSw84rFYw=
-github.com/adrianliechti/roomette v0.0.0-20261207201122-7dfc47eb26a0/go.mod h1:TulDyhIFIPT1ce+3IElUUVf3xy6l5M3TGD3tztxTleQ=
+github.com/adrianliechti/roomette v0.0.0-20261207221915-88a723036f2d h1:HefRGsJgefEAp2aVrY9YVJGlYFVocJ73gZGZWupX0sU=
+github.com/adrianliechti/roomette v0.0.0-20261207221915-88a723036f2d/go.mod h1:TulDyhIFIPT1ce+3IElUUVf3xy6l5M3TGD3tztxTleQ=
 github.com/compose-spec/compose-go/v2 v2.17.0 h1:o4jRHLu3XFLATGiFP7nLb2WPRmVV5Xa3gUrzCTw5ko0=
 github.com/compose-spec/compose-go/v2 v2.17.0/go.mod h1:JLI2dZq3P3BP3ywEEZwXMqL5/A646+bE8C49yOWu9L0=
 github.com/containerd/console v1.0.5 h1:R0ymNeydRqH2DmakFNdmjR2k0t7UPuiOV/N/27/qqsc=

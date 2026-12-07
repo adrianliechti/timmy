@@ -202,10 +202,6 @@ func TestComposeProject(t *testing.T) {
 	if fmt.Sprintf("%+v", o) != fmt.Sprintf("%+v", want) {
 		t.Fatalf("options of a service:\n got %+v\nwant %+v", o, want)
 	}
-	ports := servicePorts(project.Services["web"], map[string]struct{}{"443/tcp": {}, "8443": {}, "161/udp": {}})
-	if !slices.Equal(ports, []uint16{80, 443, 8000, 8001, 8443, 9000}) {
-		t.Fatalf("ports for other services: %v", ports)
-	}
 	if _, platform, err := serviceImage(project, project.Services["db"]); err != nil || platform.Architecture != "amd64" {
 		t.Fatalf("platform of a service: %v, %v", platform, err)
 	}
@@ -357,107 +353,99 @@ volumes:
 		t.Fatal(err)
 	}
 	run := &serviceRun{services: map[string]*service{}}
-	for name, ports := range map[string][]uint16{"web": {80}, "db": {5432}, "replica": {5432}, "cache": {6379, 80}} {
-		run.services[name] = &service{config: project.Services[name], ports: ports}
+	defer run.disconnect()
+	for _, name := range []string{"web", "db", "replica", "cache"} {
+		run.services[name] = &service{config: project.Services[name]}
 	}
-	if warnings := run.connect(); len(warnings) != 0 {
-		t.Fatalf("warnings: %q", warnings)
+	// A port that the host publishes for a service.
+	published, err := freeAddress("tcp", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	forwarded := func(name string) (addresses []string) {
-		for _, fw := range run.services[name].options.forwards {
-			addresses = append(addresses, fmt.Sprint(fw.ip, ":", fw.port))
-		}
-		return addresses
+	run.services["db"].options.ports = []publishedPort{{"tcp", published, 5432}}
+	warnings, err := run.connect(t.Context())
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("warnings: %q, %v", warnings, err)
 	}
-	// Every service has an address of its own, so that two of them can have
-	// the same port: cache and web have 80, db and replica 5432.
-	for name, want := range map[string][]string{
-		"web": {"169.254.127.2:6379", "169.254.127.2:80", "169.254.127.3:5432", "169.254.127.4:5432"},
-		"db":  {"169.254.127.2:6379", "169.254.127.2:80", "169.254.127.4:5432", "169.254.127.5:80"},
-	} {
-		if got := forwarded(name); !slices.Equal(got, want) {
-			t.Errorf("forwards of %s: %v, want %v", name, got, want)
+	// Every service has an address of its own on the project's network, in
+	// the order of the names, after the address that the network began
+	// with. The others find it there by its names, and it finds itself.
+	addresses := map[string]string{"cache": "192.168.127.3", "db": "192.168.127.4", "replica": "192.168.127.5", "web": "192.168.127.6"}
+	for name, want := range addresses {
+		if got := run.services[name].options.network.IP(); got != want {
+			t.Errorf("address of %s: %s, want %s", name, got, want)
 		}
 	}
 	hosts := []string{
-		roomette.GuestIP + " web front www", "169.254.127.2 cache", "169.254.127.3 db database", "169.254.127.4 replica",
+		"192.168.127.6 web front www", "192.168.127.3 cache", "192.168.127.4 db database", "192.168.127.5 replica",
 		roomette.HostIP + " host.docker.internal", "10.1.2.3 legacy",
 	}
 	if got := run.services["web"].options.hosts; !slices.Equal(got, hosts) {
 		t.Fatalf("hosts of web: %q", got)
 	}
-	if serviceAddress(249) != "169.254.127.251" || serviceAddress(250) != "169.254.128.2" {
-		t.Fatalf("addresses of many services: %s, %s", serviceAddress(249), serviceAddress(250))
+	if got := run.services["db"].options.hosts; !slices.Equal(got, []string{"192.168.127.4 db", "192.168.127.3 cache", "192.168.127.5 replica", "192.168.127.6 web front www"}) {
+		t.Fatalf("hosts of db: %q", got)
 	}
-	// A service whose guest does not run cannot be reached.
-	if _, err := run.services["web"].options.forwards[2].dial(); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("dialing a service that does not run: %v", err)
+	// The host's proxy servers are not for the other services.
+	direct := run.services["web"].options.direct
+	if !slices.Equal(direct, []string{"cache", "db", "database", "replica"}) {
+		t.Fatalf("names of web without a proxy: %q", direct)
 	}
-	project.Services["web"].ExtraHosts["broken"] = []string{"not-an-address"}
-	run.services["web"].config = project.Services["web"]
-	if warnings := run.connect(); len(warnings) != 1 || !strings.Contains(warnings[0], "Service web: ignoring the extra host broken") {
-		t.Fatalf("warnings: %q", warnings)
+	for _, entry := range proxyEnv([]string{"http_proxy=http://proxy.example:3128", "no_proxy=internal.example"}, direct) {
+		if name, list, _ := strings.Cut(entry, "="); strings.EqualFold(name, "no_proxy") &&
+			(!strings.HasPrefix(list, "internal.example,localhost,") || !strings.HasSuffix(list, ",cache,db,database,replica")) {
+			t.Errorf("%s: %s", name, list)
+		}
 	}
-}
+	if env := proxyEnv([]string{"http_proxy=http://proxy.example:3128", "no_proxy=*"}, direct); !slices.Contains(env, "no_proxy=*") {
+		t.Errorf("a list of all names: %q", env)
+	}
+	// The published port is open from here on, and no service's localhost
+	// is the host's.
+	if c, err := net.DialTimeout("tcp", published, 5*time.Second); err != nil {
+		t.Fatalf("the published port of a service: %v", err)
+	} else {
+		c.Close()
+	}
+	for name, s := range run.services {
+		if s.options.loopback {
+			t.Errorf("service %s shares the host's localhost", name)
+		}
+	}
+	// A port that the host cannot give ends the run before it starts.
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	failing := &serviceRun{services: map[string]*service{"db": {config: project.Services["db"]}}}
+	defer failing.disconnect()
+	failing.services["db"].options.ports = []publishedPort{{"tcp", taken.Addr().String(), 5432}}
+	if _, err := failing.connect(t.Context()); err == nil || !strings.HasPrefix(err.Error(), "service db: ") {
+		t.Fatalf("publishing a port that is taken: %v", err)
+	}
 
-// A forward passes on what the guest sends, and that it has finished sending.
-func TestForwardPort(t *testing.T) {
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// A service with the host's network is not on the project's: it shares
+	// the host's localhost, and the others have no address for it.
+	apart := &serviceRun{services: map[string]*service{}}
+	defer apart.disconnect()
+	for _, name := range []string{"web", "db"} {
+		apart.services[name] = &service{config: project.Services[name]}
 	}
-	defer echo.Close()
-	go func() {
-		for {
-			conn, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				// Answer once the client has sent everything.
-				data, _ := io.ReadAll(conn)
-				conn.Write(bytes.ToUpper(data))
-				conn.Close()
-			}()
-		}
-	}()
-	gateway, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	onHost := project.Services["db"]
+	onHost.NetworkMode = "host"
+	apart.services["db"].config = onHost
+	project.Services["web"].ExtraHosts["broken"] = []string{"not-an-address"}
+	apart.services["web"].config = project.Services["web"]
+	warnings, err = apart.connect(t.Context())
+	if err != nil || len(warnings) != 1 || !strings.Contains(warnings[0], "Service web: ignoring the extra host broken") {
+		t.Fatalf("warnings: %q, %v", warnings, err)
 	}
-	defer gateway.Close()
-	var running sync.Mutex
-	target := ""
-	go forwardPort(gateway, func() (net.Conn, error) {
-		running.Lock()
-		defer running.Unlock()
-		if target == "" {
-			return nil, net.ErrClosed
-		}
-		return net.Dial("tcp", target)
-	})
-	call := func() (string, error) {
-		conn, err := net.Dial("tcp", gateway.Addr().String())
-		if err != nil {
-			return "", err
-		}
-		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(10 * time.Second))
-		if _, err := conn.Write([]byte("ping")); err != nil {
-			return "", err
-		}
-		conn.(*net.TCPConn).CloseWrite()
-		reply, err := io.ReadAll(conn)
-		return string(reply), err
+	if db := apart.services["db"].options; !db.loopback || db.network != nil || !slices.Equal(db.hosts, []string{roomette.GuestIP + " db"}) {
+		t.Fatalf("a service with the host's network: %+v", db)
 	}
-	if reply, _ := call(); reply != "" {
-		t.Fatalf("reply from a service that does not run: %q", reply)
-	}
-	running.Lock()
-	target = echo.Addr().String()
-	running.Unlock()
-	if reply, err := call(); err != nil || reply != "PING" {
-		t.Fatalf("reply through the forward: %q, %v", reply, err)
+	if got := apart.services["web"].options.hosts; !slices.Equal(got, []string{"192.168.127.3 web front www", roomette.HostIP + " host.docker.internal", "10.1.2.3 legacy"}) {
+		t.Fatalf("hosts beside a service with the host's network: %q", got)
 	}
 }
 
@@ -680,21 +668,20 @@ func TestServiceLog(t *testing.T) {
 	}
 }
 
-// Services in guests of their own. One reaches two others by their names, on
-// the port that both of them use, and the run ends with its status once the
-// servers have stopped. Before that, one that is not root reads its configs
-// and secrets.
+// Services in guests of their own, on the network of their project. One
+// reaches two others by their names, over TCP and UDP, on ports that both
+// of them use and that nothing declares, and the run ends with its status
+// once the servers have stopped. Before that, one that is not root reads
+// its configs and secrets.
 func testGuestCompose(t *testing.T, tag string) {
 	dir := composeProject(t, map[string]string{"key.pem": "from a file\n", "compose.yaml": `
 services:
   server:
     image: ` + tag + `
-    command: ["/probe", "serve"]
-    expose: ["8042"]
+    command: ["/probe", "serve", "8042", "8043", "stay"]
   other:
     image: ` + tag + `
-    command: ["/probe", "serve"]
-    expose: ["8042"]
+    command: ["/probe", "serve", "8042", "8043", "stay"]
   files:
     image: ` + tag + `
     user: "1000:1000"
@@ -716,7 +703,7 @@ services:
         condition: service_started
       files:
         condition: service_completed_successfully
-    command: ["/probe", "call", "server:8042", "other:8042"]
+    command: ["/probe", "call", "server:8042", "other:8042", "udp/server:8043", "udp/other:8043"]
 configs:
   app.conf:
     content: |
@@ -738,7 +725,7 @@ secrets:
 	var stdout, stderr bytes.Buffer
 	err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), []string{"compose", "run", "--exit-code-from", "client", "--timeout", "5"})
 	if err != nil || strings.Count(stdout.String(), "| listening\n") != 2 ||
-		!strings.Contains(stdout.String(), "client | pong from server:8042\nclient | pong from other:8042\n") ||
+		!strings.Contains(stdout.String(), "client | pong from server:8042\nclient | pong from other:8042\nclient | pong from udp/server:8043\nclient | pong from udp/other:8043\n") ||
 		!strings.Contains(stderr.String(), "client exited with code 0\nStopping the other services\n") {
 		t.Fatalf("%v: stdout %q, stderr %q", err, &stdout, &stderr)
 	}

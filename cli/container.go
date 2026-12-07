@@ -19,7 +19,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,35 +55,26 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err = os.MkdirAll(state, 0700); err != nil {
 		return err
 	}
-	// The network is the container's own: its way out, its published ports
-	// and what other services reach it by. A container that is asked to
-	// stop keeps it for its grace period.
-	netw, err := roomette.NewNetwork(context.WithoutCancel(ctx))
-	if err != nil {
-		return err
+	// The network is the container's way out and has its published ports.
+	// A container that is asked to stop keeps it for its grace period. A
+	// service of compose run comes with its part in its project's network,
+	// which has its ports already and outlasts its restarts.
+	netw := o.network
+	if netw == nil {
+		if netw, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
+			return err
+		}
+		defer netw.Close()
+		for _, port := range o.ports {
+			if err = netw.Publish(port.protocol, port.address, port.guest); err != nil {
+				return err
+			}
+		}
 	}
-	defer netw.Close()
 	// The host and the guest's scripts talk over streams of their own, with
 	// no address and no network between them.
 	sockets := vsock.New()
 	defer sockets.Close()
-	for _, port := range o.ports {
-		if err = netw.Publish(port.protocol, port.address, port.guest); err != nil {
-			return err
-		}
-	}
-	for _, fw := range o.forwards {
-		ln, err := netw.ListenAt(fw.ip, fw.port)
-		if err != nil {
-			return fmt.Errorf("forward %s: %w", net.JoinHostPort(fw.ip, strconv.Itoa(int(fw.port))), err)
-		}
-		defer ln.Close()
-		go forwardPort(ln, fw.dial)
-	}
-	if o.attached != nil {
-		o.attached(netw)
-		defer o.attached(nil)
-	}
 	img, err := cmd.resolveRunImage(ctx, state, o)
 	if err != nil {
 		return fmt.Errorf("resolve %s for %s: %w", o.image, o.platform.String(), err)
@@ -185,7 +175,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer log.Close()
-	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Sockets: sockets,
+	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Loopback: o.loopback, Sockets: sockets,
 		Shares: services.mounts, InitFiles: files})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
@@ -205,6 +195,19 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		fmt.Fprint(cmd.Stderr, string(buf))
 	}
 	return fmt.Errorf("container guest stopped before reporting its exit status: %v", err)
+}
+
+// proxyEnv is the host's proxy servers as variables of the container, with
+// the names in direct among those that the container reaches without them.
+func proxyEnv(environ, direct []string) []string {
+	env := roomette.Proxies(environ)
+	for i, entry := range env {
+		// A list of * alone has every name already.
+		if name, list, _ := strings.Cut(entry, "="); strings.EqualFold(name, "no_proxy") && list != "*" && len(direct) > 0 {
+			env[i] = name + "=" + list + "," + strings.Join(direct, ",")
+		}
+	}
+	return env
 }
 
 func containerEnv(image, overrides []string, tty bool) []string {
@@ -310,7 +313,7 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 		Root:     &specs.Root{Path: "rootfs", Readonly: o.readOnly},
 		Hostname: cmp.Or(o.hostname, "timmy"),
 		Process: &specs.Process{
-			Args: args, Env: containerEnv(append(roomette.Proxies(os.Environ()), c.Env...), o.env, o.tty), Cwd: working, User: id,
+			Args: args, Env: containerEnv(append(proxyEnv(os.Environ(), o.direct), c.Env...), o.env, o.tty), Cwd: working, User: id,
 			Capabilities:    capabilities,
 			NoNewPrivileges: true,
 		},
@@ -425,42 +428,6 @@ func (s *guestServices) requestStop(signal string) bool {
 	}
 	_, err := fmt.Fprintf(s.control, "STOP %s\n", signal)
 	return err == nil
-}
-
-// forwardPort connects every connection that the guest makes to a forward
-// with one from dial. A target that is not there closes the guest's
-// connection: it was accepted before the target was tried and cannot be
-// refused any more.
-func forwardPort(ln net.Listener, dial func() (net.Conn, error)) {
-	for {
-		guest, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go func() {
-			defer guest.Close()
-			target, err := dial()
-			if err != nil {
-				return
-			}
-			defer target.Close()
-			done := make(chan struct{}, 2)
-			pipe := func(dst, src net.Conn) {
-				io.Copy(dst, src)
-				// Pass on the end of one direction and keep the other open.
-				if half, ok := dst.(interface{ CloseWrite() error }); ok {
-					half.CloseWrite()
-				} else {
-					dst.Close()
-				}
-				done <- struct{}{}
-			}
-			go pipe(target, guest)
-			go pipe(guest, target)
-			<-done
-			<-done
-		}()
-	}
 }
 
 func (s *guestServices) close() {

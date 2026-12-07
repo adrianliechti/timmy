@@ -37,27 +37,27 @@ type runOptions struct {
 	tmpfs               []tmpfsMount
 	hostname            string   // The default is "timmy".
 	hosts               []string // Lines for the container's /etc/hosts.
+	// The container's localhost is the host's, as with the host's network
+	// in Docker: what either side listens on, the other reaches there.
+	// Without it the container's localhost is its own.
+	loopback bool
 
 	// The rest is for a service of compose run. It has no flag of run.
-	files    []containerFile // Its configs and secrets that are not files of the host.
-	forwards []forward       // The other services, as this one reaches them.
-	started  func()          // Called when the container's process exists.
-	// Called with the network of the guest when it has one, so that other
-	// services can reach it, and with nil when it is gone.
-	attached func(*roomette.Network)
+	files   []containerFile // Its configs and secrets that are not files of the host.
+	started func()          // Called when the container's process exists.
+	// The service's part in the network of its project, where the other
+	// services reach it and its ports are published already. Without one
+	// the container has a network of its own.
+	network *roomette.Network
+	// direct are the names that the host's proxy servers do not stand
+	// before: the other services.
+	direct []string
 	// When the context ends, the container gets stopSignal, or the image's
 	// own, and stopGrace to exit. With no grace the guest ends at once.
 	stopSignal string
 	stopGrace  time.Duration
 }
 
-// A forward gives the guest a TCP service at an address outside its network:
-// what the guest connects to there is passed on to a connection from dial.
-type forward struct {
-	ip   string
-	port uint16
-	dial func() (net.Conn, error)
-}
 type publishedPort struct {
 	protocol, address string
 	guest             uint16
@@ -112,13 +112,15 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f.BoolVar(&o.readOnly, "read-only", false, "Mount the container's root file system read-only")
 	f.StringVar(&o.hostname, "hostname", "", "Host name of the container")
 	hosts := f.StringArray("add-host", nil, "Add HOST:IP to /etc/hosts, with host-gateway for the host itself (repeatable)")
+	network := f.String("network", "host", "Network of the container: host shares the host's localhost, private gives the container its own (also --net)")
+	f.StringVar(network, "net", "host", "Network of the container")
 	f.BoolVar(&o.init, "init", false, "Run an init process that forwards signals and reaps processes")
 	f.BoolVarP(&o.interactive, "interactive", "i", false, "Attach standard input")
 	f.BoolVarP(&o.tty, "tty", "t", false, "Allocate a pseudo-terminal")
 	f.Bool("rm", false, "Remove the container on exit, which is always done (also --remove)")
 	f.Bool("remove", false, "Remove the container on exit, which is always done")
 	// Apple's container has these second names. They share a line with the first.
-	for _, flag := range []string{"cwd", "remove"} {
+	for _, flag := range []string{"cwd", "remove", "net"} {
 		_ = f.MarkHidden(flag)
 	}
 	f.Usage = func() {
@@ -166,6 +168,13 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 			return o, err
 		}
 		o.ports = append(o.ports, p)
+	}
+	switch *network {
+	case "host":
+		o.loopback = true
+	case "private":
+	default:
+		return o, fmt.Errorf("invalid --network %q, expected host or private", *network)
 	}
 	if o.hostname != "" && (len(o.hostname) > 64 || !hostName.MatchString(o.hostname)) {
 		return o, fmt.Errorf("invalid --hostname %q", o.hostname)
@@ -231,7 +240,7 @@ var hostName = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9])?$`)
 
 // parseAddHost returns the line of /etc/hosts for HOST:IP or HOST=IP, where
 // an IPv6 address may be in brackets. As in Docker and Compose, host-gateway
-// is the host itself, which is also host.containers.internal.
+// is the host itself: what listens on the host's loopback.
 func parseAddHost(s string) (string, error) {
 	host, ip, ok := strings.Cut(s, "=")
 	if !ok {

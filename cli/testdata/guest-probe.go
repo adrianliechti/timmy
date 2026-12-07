@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -43,7 +44,16 @@ func main() {
 		fmt.Print("tty stdout")
 		fmt.Fprint(os.Stderr, " and stderr")
 	case "serve":
-		serve()
+		// The ports are 8042 and 8043, or the two that follow. After
+		// "stay" the server does not end when it has answered.
+		tcp, udp := "8042", "8043"
+		if len(os.Args) >= 4 {
+			tcp, udp = os.Args[2], os.Args[3]
+		}
+		serve(tcp, udp)
+		if len(os.Args) == 5 && os.Args[4] == "stay" {
+			select {}
+		}
 	case "files":
 		// What the container sees of its configs and secrets, none of which
 		// it may change.
@@ -62,16 +72,26 @@ func main() {
 		for _, address := range os.Args[2:] {
 			call(address)
 		}
+	case "refused":
+		// Nothing is at these addresses for the container.
+		for _, address := range os.Args[2:] {
+			conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+			if err == nil {
+				conn.Close()
+				panic("connected to " + address)
+			}
+			fmt.Println("refused at", address)
+		}
 	default:
 		panic("unknown probe command")
 	}
 }
 
-func serve() {
-	tcp, err := net.Listen("tcp4", ":8042")
+func serve(tcpPort, udpPort string) {
+	tcp, err := net.Listen("tcp4", ":"+tcpPort)
 	check(err)
 	defer tcp.Close()
-	udp, err := net.ListenPacket("udp4", ":8043")
+	udp, err := net.ListenPacket("udp4", ":"+udpPort)
 	check(err)
 	defer udp.Close()
 	fmt.Println("listening")
@@ -97,14 +117,21 @@ func serve() {
 	check(err)
 }
 
-// call reaches the TCP server of another container by its name. Until that
-// server listens, a connection through the gateway is closed at once.
+// call reaches the server of another container by its name, or one of the
+// host: its TCP port, or its UDP port for an address that begins with udp/.
+// Until that server listens, a connection is refused and a datagram has no
+// answer.
 func call(address string) {
+	network, to := "tcp", address
+	if rest, ok := strings.CutPrefix(address, "udp/"); ok {
+		network, to = "udp", rest
+	}
 	var err error
 	for range 100 {
 		var conn net.Conn
 		var reply [4]byte
-		if conn, err = net.DialTimeout("tcp", address, 5*time.Second); err == nil {
+		if conn, err = net.DialTimeout(network, to, 5*time.Second); err == nil {
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
 			if _, err = conn.Write([]byte("ping")); err == nil {
 				_, err = io.ReadFull(conn, reply[:])
 			}

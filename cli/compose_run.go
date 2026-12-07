@@ -99,13 +99,8 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		if err != nil {
 			return err
 		}
-		img, err := cmd.ensureImage(ctx, state, project, s.config, o)
-		if err != nil {
+		if _, err := cmd.ensureImage(ctx, state, project, s.config, o); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
-		}
-		config, err := img.ConfigFile()
-		if err != nil {
-			return err
 		}
 		var warnings []string
 		if s.options, warnings, err = serviceOptions(project, s.config, image, platform); err != nil {
@@ -132,11 +127,10 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 			s.options.ports[j] = port
 			fmt.Fprintf(cmd.Stderr, "Service %s: port %d/%s is published at %s\n", name, port.guest, port.protocol, port.address)
 		}
-		s.ports = servicePorts(s.config, config.Config.ExposedPorts)
 		s.out = Command{Name: cmd.Name, Stdin: cmd.Stdin, Stdout: run.log.writer(name, i, false), Stderr: run.log.writer(name, i, true)}
 		if ignored := unsupported(map[string]bool{
 			"cap_add": len(s.config.CapAdd) > 0, "devices": len(s.config.Devices) > 0,
-			"network_mode": s.config.NetworkMode != "" && s.config.NetworkMode != "bridge", "privileged": s.config.Privileged,
+			"network_mode": !slices.Contains([]string{"", "bridge", "host"}, s.config.NetworkMode), "privileged": s.config.Privileged,
 			"scale": s.config.Scale != nil && *s.config.Scale > 1,
 		}); ignored != "" {
 			fmt.Fprintf(cmd.Stderr, "Service %s: ignoring %s\n", name, ignored)
@@ -148,8 +142,13 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		}
 		run.services[name] = s
 	}
-	for _, warning := range run.connect() {
+	defer run.disconnect()
+	warnings, err := run.connect(ctx)
+	for _, warning := range warnings {
 		fmt.Fprintln(cmd.Stderr, warning)
+	}
+	if err != nil {
+		return err
 	}
 	return run.wait(ctx)
 }
@@ -370,39 +369,6 @@ func serviceFiles(project *types.Project, s types.ServiceConfig, o *runOptions, 
 	return warnings, nil
 }
 
-// servicePorts returns the TCP ports on which other services reach s: the
-// ones that it exposes or publishes and the ones that its image declares.
-func servicePorts(s types.ServiceConfig, declared map[string]struct{}) []uint16 {
-	found := map[uint16]bool{}
-	add := func(spec string) {
-		ports, protocol, _ := strings.Cut(spec, "/")
-		first, last, isRange := strings.Cut(ports, "-")
-		low, err := strconv.ParseUint(first, 10, 16)
-		high := low
-		if isRange && err == nil {
-			high, err = strconv.ParseUint(last, 10, 16)
-		}
-		if err != nil || (protocol != "" && protocol != "tcp") {
-			return
-		}
-		for port := low; port > 0 && port <= high; port++ {
-			found[uint16(port)] = true
-		}
-	}
-	for _, spec := range s.Expose {
-		add(spec)
-	}
-	for spec := range declared {
-		add(spec)
-	}
-	for _, p := range s.Ports {
-		if cmp.Or(p.Protocol, "tcp") == "tcp" && p.Target > 0 && p.Target <= 65535 {
-			found[uint16(p.Target)] = true
-		}
-	}
-	return slices.Sorted(maps.Keys(found))
-}
-
 func freeAddress(protocol, ip string) (string, error) {
 	if protocol == "udp" {
 		conn, err := net.ListenPacket("udp", net.JoinHostPort(ip, "0"))
@@ -423,8 +389,7 @@ func freeAddress(protocol, ip string) (string, error) {
 type service struct {
 	config  types.ServiceConfig
 	options runOptions
-	ports   []uint16 // TCP ports for the other services.
-	out     Command  // Prints with the name of the service.
+	out     Command // Prints with the name of the service.
 
 	started chan struct{} // Closed when its process exists, or has run.
 	once    sync.Once
@@ -437,53 +402,70 @@ func (s *service) markStarted() { s.once.Do(func() { close(s.started) }) }
 
 // serviceRun is the state of one compose run.
 //
-// Every service has a guest and a private network of its own. In the hosts
-// file of each, the others have addresses of their own outside that network,
-// so that two of them can serve the same port. What a service sends to such
-// an address arrives at its gateway, in this process, which listens there on
-// the ports of the other service and connects them to the other guest.
+// Every service has a guest of its own, and the guests of a project are on
+// one network of their own, as the containers of a Compose project are:
+// each has an address there, and the others reach every port of it, TCP or
+// UDP, by its names. The host reaches a service through the ports that it
+// publishes, and no other project's services reach it at all. A service
+// with the host's network (network_mode: host) is not on the project's: its
+// localhost is the host's, where it finds the ports that the others
+// publish.
 type serviceRun struct {
 	options  composeRunOptions
 	services map[string]*service
 	log      *serviceLog
 	// start runs the container of a service until it exits.
 	start func(context.Context, *service, runOptions) error
-
-	mu       sync.Mutex
-	networks map[string]*roomette.Network // Of the services whose guest runs now.
+	// network is the project's, once a service is on it.
+	network *roomette.Network
 }
 
-// serviceAddress is where the other services find the one with this index.
-// A link-local address reaches the gateway like any other, and a port there
-// that no service declares is refused at once rather than looked for on the
-// host's own network.
-func serviceAddress(index int) string {
-	return fmt.Sprintf("169.254.%d.%d", 127+index/250, 2+index%250)
-}
+// hostNetwork is whether a service has the host's network instead of a
+// place in its project's.
+func hostNetwork(s types.ServiceConfig) bool { return s.NetworkMode == "host" }
 
-// dial connects to a port of a service in its guest.
-func (r *serviceRun) dial(name string, port uint16) (net.Conn, error) {
-	r.mu.Lock()
-	network := r.networks[name]
-	r.mu.Unlock()
-	if network == nil {
-		return nil, net.ErrClosed
-	}
-	// A guest that is still starting does not answer.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return network.Dial(ctx, port)
-}
-
-// connect gives every service the names of the others and forwards to their
-// ports. It returns what it could not make of the extra hosts.
-func (r *serviceRun) connect() (warnings []string) {
+// connect puts the services on the project's network, each with its names
+// and its published ports, and gives every service the hosts file that
+// finds the others. A service keeps its place, and so its address, when it
+// restarts. It returns what it could not make of the extra hosts, and an
+// error where a port could not be published.
+func (r *serviceRun) connect(ctx context.Context) (warnings []string, err error) {
 	names := slices.Sorted(maps.Keys(r.services))
 	for _, name := range names {
 		s := r.services[name]
-		s.options.hosts = []string{roomette.GuestIP + " " + strings.Join(serviceNames(s.config), " ")}
-		for index, other := range names {
-			if other == name {
+		if hostNetwork(s.config) {
+			s.options.loopback = true
+			continue
+		}
+		if r.network == nil {
+			// It outlasts ctx for the grace period of the services.
+			if r.network, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
+				return warnings, err
+			}
+		}
+		if s.options.network, err = r.network.Join(serviceNames(s.config)...); err != nil {
+			return warnings, fmt.Errorf("service %s: %w", name, err)
+		}
+		for _, port := range s.options.ports {
+			if err = s.options.network.Publish(port.protocol, port.address, port.guest); err != nil {
+				return warnings, fmt.Errorf("service %s: %w", name, err)
+			}
+		}
+	}
+	for _, name := range names {
+		s := r.services[name]
+		// As in Docker, a container finds its own names too. The names of
+		// the others are the network's to resolve as well; the hosts file
+		// adds what a link calls them, and serves a program that asks no
+		// name server.
+		own := roomette.GuestIP
+		if s.options.network != nil {
+			own = s.options.network.IP()
+		}
+		s.options.hosts = []string{own + " " + strings.Join(serviceNames(s.config), " ")}
+		s.options.direct = nil
+		for _, other := range names {
+			if other == name || s.options.network == nil || r.services[other].options.network == nil {
 				continue
 			}
 			called := serviceNames(r.services[other].config)
@@ -492,13 +474,8 @@ func (r *serviceRun) connect() (warnings []string) {
 					called = append(called, alias)
 				}
 			}
-			address := serviceAddress(index)
-			s.options.hosts = append(s.options.hosts, address+" "+strings.Join(called, " "))
-			for _, port := range r.services[other].ports {
-				s.options.forwards = append(s.options.forwards, forward{ip: address, port: port, dial: func() (net.Conn, error) {
-					return r.dial(other, port)
-				}})
-			}
+			s.options.hosts = append(s.options.hosts, r.services[other].options.network.IP()+" "+strings.Join(called, " "))
+			s.options.direct = append(s.options.direct, called...)
 		}
 		for _, host := range slices.Sorted(maps.Keys(s.config.ExtraHosts)) {
 			for _, ip := range s.config.ExtraHosts[host] {
@@ -514,7 +491,14 @@ func (r *serviceRun) connect() (warnings []string) {
 			}
 		}
 	}
-	return warnings
+	return warnings, nil
+}
+
+// disconnect ends the project's network, and with it the published ports.
+func (r *serviceRun) disconnect() {
+	if r.network != nil {
+		r.network.Close()
+	}
 }
 
 // serviceNames returns what other services call s.
@@ -640,19 +624,6 @@ func (r *serviceRun) supervise(ctx context.Context, s *service) {
 	delay := 100 * time.Millisecond
 	for restarts := 0; ; restarts++ {
 		o := s.options
-		// The other services reach this one through its network.
-		o.attached = func(network *roomette.Network) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if r.networks == nil {
-				r.networks = map[string]*roomette.Network{}
-			}
-			if network == nil {
-				delete(r.networks, name)
-			} else {
-				r.networks[name] = network
-			}
-		}
 		o.started = s.markStarted
 		began := time.Now()
 		err := r.start(ctx, s, o)
