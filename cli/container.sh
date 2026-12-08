@@ -26,7 +26,27 @@ fi
 ) 3>&- 4>&- 6>&- 7>&- &
 control_pid=$!
 status=0
-crun --root /run/timmy-runtime/state --cgroup-manager=disabled run --pid-file /run/timmy-runtime/pid --bundle /data/container timmy <&6 >&3 2>&4 3>&- 4>&- 5>&- 6>&- 7>&- || status=$?
+if [ -e /proc/self/fd/7 ]; then
+    crun --root /run/timmy-runtime/state --cgroup-manager=disabled run --pid-file /run/timmy-runtime/pid --bundle /data/container timmy <&6 >&3 2>&4 3>&- 4>&- 5>&- 6>&- 7>&- || status=$?
+else
+    # A program may open /dev/stdout or /dev/stderr again, as nginx does
+    # for its logs, which works for a pipe but not for a stream of the host.
+    # The container's streams are pipes.
+    pipes=/run/timmy-runtime/pipes
+    mkdir -p "$pipes"
+    mkfifo "$pipes/in" "$pipes/out" "$pipes/err"
+    cat <&6 >"$pipes/in" 3>&- 4>&- 5>&- 7>&- &
+    input_pid=$!
+    cat <"$pipes/out" >&3 4>&- 5>&- 6>&- 7>&- &
+    output_pid=$!
+    cat <"$pipes/err" >&4 3>&- 5>&- 6>&- 7>&- &
+    errors_pid=$!
+    crun --root /run/timmy-runtime/state --cgroup-manager=disabled run --pid-file /run/timmy-runtime/pid --bundle /data/container timmy <"$pipes/in" >"$pipes/out" 2>"$pipes/err" 3>&- 4>&- 5>&- 6>&- 7>&- || status=$?
+    # The output is all there once the processes of the container, which
+    # end with it, have closed the pipes.
+    wait "$output_pid" "$errors_pid" 2>/dev/null || true
+    kill "$input_pid" 2>/dev/null || true
+fi
 for pid in "${resize_pid:-}" "$control_pid"; do
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
 done
