@@ -1,14 +1,9 @@
+# The data disk is an overlay of the image's disk, which has the image's
+# files in container/rootfs.
 mountpoint -q /data
-mkdir -p /data/container /run/timmy-runtime
+[ -d /data/container/rootfs ] || { echo "The image's disk has no root file system" >&2; exit 1; }
+mkdir -p /run/timmy-runtime
 cd /data/container
-# A container of the daemon keeps its disk from one run to the next, and
-# with it the files that it changed.
-if [ ! -e .timmy-rootfs ]; then
-    rm -rf rootfs
-    mkdir rootfs
-    tar --numeric-owner -xf /dev/vdc -C rootfs
-    : >.timmy-rootfs
-fi
 # Archives that the host gives the container's files, each with its directory.
 if [ -f /run/kw-lower/timmy-copies ]; then
     while read -r archive dir; do

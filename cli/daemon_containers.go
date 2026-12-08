@@ -51,7 +51,7 @@ type runningGuest interface {
 type liveGuest struct {
 	services *guestServices
 	spec     *specs.Spec
-	archive  string
+	accounts imageAccounts
 }
 
 func (g *liveGuest) signal(name string) bool { return g.services.requestStop(name) }
@@ -59,13 +59,13 @@ func (g *liveGuest) exec(ctx context.Context, p guestProcess) (int, error) {
 	return g.services.exec(ctx, p)
 }
 func (g *liveGuest) process() specs.Process               { return *g.spec.Process }
-func (g *liveGuest) user(name string) (specs.User, error) { return imageUser(g.archive, name) }
+func (g *liveGuest) user(name string) (specs.User, error) { return g.accounts.user(name) }
 
 // runGuest is the daemon's guestRunner: a guest of Roomette's.
 func (d *daemon) runGuest(ctx context.Context, o runOptions, stdout, stderr io.Writer, started func(runningGuest)) error {
 	var guest liveGuest
-	o.attach = func(services *guestServices, spec *specs.Spec, archive string) {
-		guest = liveGuest{services, spec, archive}
+	o.attach = func(services *guestServices, spec *specs.Spec, accounts imageAccounts) {
+		guest = liveGuest{services, spec, accounts}
 	}
 	o.started = func() { started(&guest) }
 	return Command{Name: d.cmd.Name, Stdout: stdout, Stderr: stderr}.runContainer(ctx, o)

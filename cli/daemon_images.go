@@ -556,8 +556,8 @@ func (d *daemon) deleteImage(ctx context.Context, raw string, force bool) ([]ima
 	if err := writeCatalog(dir, catalog); err != nil {
 		return nil, err
 	}
-	freed := sweep(filepath.Join(dir, "blobs"), "", keep) + sweep(filepath.Join(d.state, "rootfs"), ".tar", keep)
-	_ = freed
+	sweep(filepath.Join(dir, "blobs"), "", keep)
+	sweepRootfs(d.state, keep)
 	for _, r := range resp {
 		if r.Untagged != "" {
 			d.events.publish(events.ImageEventType, events.ActionUnTag, r.Untagged, map[string]string{"name": r.Untagged})

@@ -1,7 +1,7 @@
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
-github.com/adrianliechti/roomette v0.0.0-20261208071448-87c40c4afe24 h1:UK39HZ8JzXBoQQ++bIWXB1llxzaRZDBiO8JUJJVz2lU=
-github.com/adrianliechti/roomette v0.0.0-20261208071448-87c40c4afe24/go.mod h1:TulDyhIFIPT1ce+3IElUUVf3xy6l5M3TGD3tztxTleQ=
+github.com/adrianliechti/roomette v0.0.0-20261208104415-0d56a86d6888 h1:ol+dVuq8xl8doETkBssTCdlIt7Bx2kZ128HH/EOBUNA=
+github.com/adrianliechti/roomette v0.0.0-20261208104415-0d56a86d6888/go.mod h1:TulDyhIFIPT1ce+3IElUUVf3xy6l5M3TGD3tztxTleQ=
 github.com/compose-spec/compose-go/v2 v2.17.0 h1:o4jRHLu3XFLATGiFP7nLb2WPRmVV5Xa3gUrzCTw5ko0=
 github.com/compose-spec/compose-go/v2 v2.17.0/go.mod h1:JLI2dZq3P3BP3ywEEZwXMqL5/A646+bE8C49yOWu9L0=
 github.com/containerd/console v1.0.5 h1:R0ymNeydRqH2DmakFNdmjR2k0t7UPuiOV/N/27/qqsc=

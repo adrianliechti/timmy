@@ -61,15 +61,15 @@ type runOptions struct {
 	stopGrace  time.Duration
 
 	// The rest is for a container of the daemon, which outlives a run.
-	dir     string           // Keeps its data disk, and so its files, from one run to the next.
+	dir     string           // Keeps its root file system's delta, and so its files, from one run to the next.
 	offline bool             // It has no network at all.
 	input   io.Reader        // Its standard input, which a Close of its own ends.
 	console specs.Box        // The first size of its terminal.
 	resize  <-chan specs.Box // The sizes that its terminal takes after.
 	copies  []archiveCopy    // To unpack into its files before it starts.
 	// attach is called before the guest starts, with what reaches it, the
-	// container's runtime spec and its image's files.
-	attach func(services *guestServices, spec *specs.Spec, archive string)
+	// container's runtime spec and its image's accounts.
+	attach func(services *guestServices, spec *specs.Spec, accounts imageAccounts)
 }
 
 // An archiveCopy is a tar file of the host for the files of a container,

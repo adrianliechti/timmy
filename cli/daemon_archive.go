@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"archive/tar"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,8 +16,7 @@ import (
 
 // docker cp works with the files of a container that runs, by a process of
 // its guest that sees them below /proc/PID/root, and into one that does not
-// run by an archive that its next start unpacks. What docker cp learns of
-// the paths of one that does not run are its image's.
+// run by an archive that its next start unpacks.
 
 // pathStat is what Docker says of a path of a container in the header
 // X-Docker-Container-Path-Stat.
@@ -88,50 +86,6 @@ func statPath(r *http.Request, guest runningGuest, p string) (pathStat, error) {
 	return s, nil
 }
 
-// statImagePath says what the image of a container has at a path: its files
-// before any run of the container changed them.
-func (d *daemon) statImagePath(c *daemonContainer, p string) (pathStat, error) {
-	c.mu.Lock()
-	ref, platform := c.rec.ImageID, c.rec.Platform
-	c.mu.Unlock()
-	want := strings.TrimPrefix(path.Clean(p), "/")
-	if want == "" {
-		return pathStat{Name: "/", Mode: os.ModeDir | 0755}, nil
-	}
-	_, img, err := d.localImage(ref, &platform)
-	if err != nil {
-		return pathStat{}, err
-	}
-	archive, err := flatRootfs(d.state, img)
-	if err != nil {
-		return pathStat{}, err
-	}
-	f, err := os.Open(archive)
-	if err != nil {
-		return pathStat{}, err
-	}
-	defer f.Close()
-	parent := false
-	for tr := tar.NewReader(f); ; {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return pathStat{}, err
-		}
-		name := strings.TrimPrefix(path.Clean("/"+h.Name), "/")
-		if name == want {
-			return pathStat{Name: path.Base(p), Size: h.Size, Mode: h.FileInfo().Mode(), Mtime: h.ModTime, LinkTarget: h.Linkname}, nil
-		}
-		parent = parent || strings.HasPrefix(name, want+"/")
-	}
-	if parent {
-		return pathStat{Name: path.Base(p), Mode: os.ModeDir | 0755}, nil
-	}
-	return pathStat{}, notFound("Could not find the file %s in container %s", p, c.id())
-}
-
 func setPathStat(w http.ResponseWriter, s pathStat) {
 	data, _ := json.Marshal(s)
 	w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(data))
@@ -146,12 +100,11 @@ func (d *daemon) statArchive(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var s pathStat
-	if guest, running := c.runningGuestOf(); running == nil {
-		s, err = statPath(r, guest, p)
-	} else {
-		s, err = d.statImagePath(c, p)
+	guest, err := c.runningGuestOf()
+	if err != nil {
+		return err
 	}
+	s, err := statPath(r, guest, p)
 	if err != nil {
 		return err
 	}

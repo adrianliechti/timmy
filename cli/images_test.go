@@ -327,7 +327,7 @@ func TestRunProcessOverrides(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		spec, err := containerSpec(config, o, "")
+		spec, err := containerSpec(config, o, imageAccounts{})
 		if err != nil || !slices.Equal(spec.Process.Args, tc.want) || spec.Process.Cwd != tc.cwd {
 			t.Fatal(tc, spec, err)
 		}
