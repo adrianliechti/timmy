@@ -202,11 +202,12 @@ These work with `docker` 29 and `docker compose` 5:
 - `volume` and `network` with `create`, `ls`, `inspect`, `rm` and `prune`, and `network connect` and `disconnect`.
 - `version`, `info`, `events`, `system df` and `context`.
 - `compose up` with `-d`, `--build` and `--wait`, `depends_on` with `service_healthy`, and `compose down`, `ps`, `logs`, `exec`, `run`, `stop`, `start`, `restart` and `build`.
+- Testcontainers for Go, with `TESTCONTAINERS_RYUK_DISABLED=true`, and `devcontainer up` and `exec` of the Dev Containers CLI.
 
 What differs from Docker:
 
 - A container is on one network: of those it has, the one of highest `gw_priority`, then one other than `bridge`, then the first by name. A container that runs is neither connected to a network nor disconnected from one.
-- Containers share nothing but networks and volumes: `--network container:NAME` is refused, and `--pid`, `--ipc`, `--device`, `--privileged` and `--cap-add` are ignored.
+- Containers share nothing but networks and volumes: `--network container:NAME` is refused, and `--pid`, `--ipc`, `--device`, `--privileged` and `--cap-add` are ignored. A Unix socket of the host, such as the daemon's own, cannot be mounted into a container, so Testcontainers' Ryuk does not start.
 - `pause`, `unpause`, `commit`, `export`, `import`, `diff`, `search`, plugins and swarm mode, with its services, stacks, secrets and configs, are not supported.
 - A build's `FROM` images come from their registries: an image that is only among timmy's images, built or loaded, is not a base for another build. The legacy builder, `DOCKER_BUILDKIT=0`, is not supported, and `builder prune` frees nothing.
 - `docker cp` copies from a container only while it runs. Into one that does not run it copies what its next start unpacks, and it sees the paths of its image.
