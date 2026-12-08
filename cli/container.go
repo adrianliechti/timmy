@@ -60,7 +60,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	// service of compose run comes with its part in its project's network,
 	// which has its ports already and outlasts its restarts.
 	netw := o.network
-	if netw == nil {
+	if netw == nil && !o.offline {
 		if netw, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
 			return err
 		}
@@ -86,11 +86,14 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if variant, other := otherVariant(img, o.platform); other {
 		fmt.Fprintf(cmd.Stderr, "%s has no %s variant, running %s\n", familiarImage(o.image), o.platform.String(), variant.String())
 	}
-	tmp, err := os.MkdirTemp(state, ".run-")
-	if err != nil {
-		return err
+	// A container of the daemon keeps its disk in a directory of its own.
+	tmp := o.dir
+	if tmp == "" {
+		if tmp, err = os.MkdirTemp(state, ".run-"); err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
 	}
-	defer os.RemoveAll(tmp)
 	archive, err := flatRootfs(state, img)
 	if err != nil {
 		return err
@@ -164,12 +167,19 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
 		return err
 	}
+	if err = services.mountCopies(o.copies, files, &setup); err != nil {
+		return err
+	}
+	if o.attach != nil {
+		o.attach(&services, spec, archive)
+	}
 	data, err := json.Marshal(spec)
 	if err != nil {
 		return err
 	}
 	files["timmy-spec"] = data
 	files["timmy-container"] = []byte("set -eu\n" + setup.String() + containerScript)
+	files["timmy-exec"] = []byte(execScript)
 	// The script runs with its streams to the host open, as the file
 	// descriptors that it uses them by.
 	files["timmy-job"] = []byte("exec kwbox vsock open " + strings.Join(services.streams, " ") + " -- /bin/bash /run/kw-lower/timmy-container\n")
@@ -268,42 +278,9 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 	if o.user != "" {
 		c.User = o.user
 	}
-	var id specs.User
-	if c.User != "" {
-		f, err := os.Open(archive)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		account := map[string][]byte{}
-		tr := tar.NewReader(f)
-		for len(account) < 2 {
-			h, err := tr.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			name := path.Clean(h.Name)
-			if (name == "etc/passwd" || name == "etc/group") && h.Typeflag == tar.TypeReg {
-				if h.Size > 16<<20 {
-					return nil, fmt.Errorf("image %s is too large", h.Name)
-				}
-				account[name], err = io.ReadAll(tr)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(account["etc/passwd"]), bytes.NewReader(account["etc/group"]))
-		if err != nil {
-			return nil, fmt.Errorf("image user %q: %w", c.User, err)
-		}
-		id.UID, id.GID = uint32(u.Uid), uint32(u.Gid)
-		for _, g := range u.Sgids {
-			id.AdditionalGids = append(id.AdditionalGids, uint32(g))
-		}
+	id, err := imageUser(archive, c.User)
+	if err != nil {
+		return nil, err
 	}
 	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"}
 	capabilities := &specs.LinuxCapabilities{Bounding: caps}
@@ -354,6 +331,50 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: initPath, Type: "bind", Source: "/sbin/tini-static", Options: []string{"bind", "ro", "nosuid", "nodev"}})
 	}
 	return spec, nil
+}
+
+// imageUser returns who name is in the files of an image: a user or UID,
+// optionally followed by :GROUP or :GID. Without a name it is root.
+func imageUser(archive, name string) (specs.User, error) {
+	var id specs.User
+	if name == "" {
+		return id, nil
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		return id, err
+	}
+	defer f.Close()
+	account := map[string][]byte{}
+	tr := tar.NewReader(f)
+	for len(account) < 2 {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return id, err
+		}
+		name := path.Clean(h.Name)
+		if (name == "etc/passwd" || name == "etc/group") && h.Typeflag == tar.TypeReg {
+			if h.Size > 16<<20 {
+				return id, fmt.Errorf("image %s is too large", h.Name)
+			}
+			account[name], err = io.ReadAll(tr)
+			if err != nil {
+				return id, err
+			}
+		}
+	}
+	u, err := user.GetExecUser(name, nil, bytes.NewReader(account["etc/passwd"]), bytes.NewReader(account["etc/group"]))
+	if err != nil {
+		return id, fmt.Errorf("image user %q: %w", name, err)
+	}
+	id.UID, id.GID = uint32(u.Uid), uint32(u.Gid)
+	for _, g := range u.Sgids {
+		id.AdditionalGids = append(id.AdditionalGids, uint32(g))
+	}
+	return id, nil
 }
 
 // tmpfsOptions adds to the options of a tmpfs those of Docker, nosuid, nodev
@@ -419,6 +440,7 @@ type guestServices struct {
 	// when the container's process exists until it has exited.
 	mu      sync.Mutex
 	control net.Conn
+	execs   int // The processes that the host had run beside the container's.
 }
 
 // requestStop has the guest send signal to the container's process. It

@@ -20,6 +20,7 @@ import (
 	"github.com/docker/cli/pkg/kvfile"
 	"github.com/docker/go-units"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/spf13/pflag"
 )
 
@@ -58,7 +59,22 @@ type runOptions struct {
 	// own, and stopGrace to exit. With no grace the guest ends at once.
 	stopSignal string
 	stopGrace  time.Duration
+
+	// The rest is for a container of the daemon, which outlives a run.
+	dir     string           // Keeps its data disk, and so its files, from one run to the next.
+	offline bool             // It has no network at all.
+	input   io.Reader        // Its standard input, which a Close of its own ends.
+	console specs.Box        // The first size of its terminal.
+	resize  <-chan specs.Box // The sizes that its terminal takes after.
+	copies  []archiveCopy    // To unpack into its files before it starts.
+	// attach is called before the guest starts, with what reaches it, the
+	// container's runtime spec and its image's files.
+	attach func(services *guestServices, spec *specs.Spec, archive string)
 }
+
+// An archiveCopy is a tar file of the host for the files of a container,
+// below dir.
+type archiveCopy struct{ Archive, Dir string }
 
 type publishedPort struct {
 	protocol, address string
