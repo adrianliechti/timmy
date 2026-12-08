@@ -25,6 +25,11 @@ func TestGuestSize(t *testing.T) {
 			t.Errorf("build %s: %+v, %v", args, b.Size, err)
 		}
 	}
+	for host, want := range map[int]int{1: 1, 2: 2, 3: 2, 4: 2, 6: 3, 10: 5, 32: 16, 64: 16} {
+		if got := builderCPUs(host); got != want {
+			t.Errorf("a host with %d CPUs has a builder of %d, want %d", host, got, want)
+		}
+	}
 	for _, args := range []string{"--cpus 16.5", "--cpus -1", "--cpus two", "--cpus NaN", "-m 63m", "-m 129g", "-m -1g", "-m lots"} {
 		if _, err := parseRun(append(strings.Fields(args), "app"), io.Discard, "timmy"); err == nil {
 			t.Errorf("run accepted %s", args)
