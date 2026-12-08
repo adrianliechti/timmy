@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/distribution/reference"
@@ -53,9 +55,41 @@ func imagePlatform(s string) (v1.Platform, error) {
 	}
 }
 
+// hostPlatform is the platform of the host's processor, the default of
+// builds and runs. Roomette copies most of the code of its images as it is
+// and keeps their registers in the processor's, where it rewrites every
+// instruction of the other platform's.
+func hostPlatform() v1.Platform {
+	if runtime.GOARCH == "amd64" {
+		return v1.Platform{OS: "linux", Architecture: "amd64"}
+	}
+	return v1.Platform{OS: "linux", Architecture: "arm64"}
+}
+
+// otherPlatform is the platform that Roomette runs besides p.
+func otherPlatform(p v1.Platform) v1.Platform {
+	if p.Architecture == "amd64" {
+		return v1.Platform{OS: "linux", Architecture: "arm64"}
+	}
+	return v1.Platform{OS: "linux", Architecture: "amd64"}
+}
+
+// otherVariant returns the platform of img and whether it is not want's:
+// the image had no variant for want, and img is that of the other.
+func otherVariant(img v1.Image, want v1.Platform) (v1.Platform, bool) {
+	config, err := img.ConfigFile()
+	if err != nil {
+		return want, false
+	}
+	return v1.Platform{OS: config.OS, Architecture: config.Architecture}, config.Architecture != want.Architecture
+}
+
 // platformFlags are the two ways to choose among the variants of an image:
 // --platform, or --arch for the architecture alone.
 type platformFlags struct{ platform, arch string }
+
+// chosen reports whether a flag chose the platform.
+func (p platformFlags) chosen() bool { return p.platform != "" || p.arch != "" }
 
 func (p *platformFlags) add(f *pflag.FlagSet, usage string) {
 	f.StringVar(&p.platform, "platform", "", usage+" (linux/arm64 or linux/amd64)")
@@ -121,8 +155,15 @@ func findImage(entries []v1.Descriptor, ref string) (v1.Descriptor, error) {
 	return found, fmt.Errorf("%w: %s", errNoImage, ref)
 }
 
+// resolveRunImage returns the image of a run for its platform, from the
+// store or the registry as its pull policy says. Where the run may have the
+// other platform, an image that has none for this one has its other.
 func (cmd Command) resolveRunImage(ctx context.Context, state string, o runOptions) (v1.Image, error) {
 	dir := filepath.Join(state, "images")
+	platforms := []v1.Platform{o.platform}
+	if o.eitherPlatform {
+		platforms = append(platforms, otherPlatform(o.platform))
+	}
 	if o.pull != "always" {
 		idx, err := openStore(dir)
 		if err != nil {
@@ -136,6 +177,11 @@ func (cmd Command) resolveRunImage(ctx context.Context, state string, o runOptio
 		if err == nil {
 			var img v1.Image
 			img, err = platformImage(idx, d, o.platform, "")
+			// The other platform's will do for an image that was made for
+			// it alone, as one built for it, or one that is not pulled.
+			if errors.Is(err, errPlatform) && len(platforms) > 1 && (o.pull == "never" || !listsPlatform(idx, d, o.platform)) {
+				img, err = platformImage(idx, d, platforms[1], "")
+			}
 			if err == nil {
 				return img, nil
 			}
@@ -148,7 +194,29 @@ func (cmd Command) resolveRunImage(ctx context.Context, state string, o runOptio
 	if imageID.MatchString(o.image) {
 		return nil, fmt.Errorf("cannot pull a local image ID %s", o.image)
 	}
-	return cmd.pullImage(ctx, state, o.image, o.platform)
+	return cmd.pullImage(ctx, state, o.image, platforms...)
+}
+
+// listsPlatform reports whether the image of d is made for want, as far as
+// the store knows without the image itself.
+func listsPlatform(idx v1.ImageIndex, d v1.Descriptor, want v1.Platform) bool {
+	if d.Platform != nil {
+		return d.Platform.Satisfies(want)
+	}
+	if d.MediaType.IsIndex() {
+		nested, err := idx.ImageIndex(d.Digest)
+		if err != nil {
+			return false
+		}
+		m, err := nested.IndexManifest()
+		return err == nil && slices.ContainsFunc(m.Manifests, func(child v1.Descriptor) bool { return listsPlatform(nested, child, want) })
+	}
+	img, err := idx.Image(d.Digest)
+	if err != nil {
+		return false
+	}
+	config, err := img.ConfigFile()
+	return err == nil && config.OS == want.OS && config.Architecture == want.Architecture
 }
 
 // Write the selected image and the original indexes leading to it. Retaining
@@ -203,16 +271,24 @@ func platformImage(idx v1.ImageIndex, d v1.Descriptor, want v1.Platform, stage l
 	return img, err
 }
 
-func (cmd Command) pullImage(ctx context.Context, state, image string, platform v1.Platform) (v1.Image, error) {
+// pullImage pulls an image for the first of platforms that the registry has
+// it for, or else for the first.
+func (cmd Command) pullImage(ctx context.Context, state, image string, platforms ...v1.Platform) (v1.Image, error) {
 	ref, err := name.ParseReference(image)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintln(cmd.Stderr, "Pulling", image, "for", platform.String())
-	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(cmd.registryKeychain()))
 	if err != nil {
 		return nil, err
 	}
+	platform := platforms[0]
+	if len(platforms) > 1 {
+		if platform, err = remotePlatform(desc, platforms); err != nil {
+			return nil, err
+		}
+	}
+	fmt.Fprintln(cmd.Stderr, "Pulling", image, "for", platform.String())
 	dir := filepath.Join(state, "images")
 	idx, err := openStore(dir)
 	if err != nil {
@@ -269,6 +345,50 @@ func (cmd Command) pullImage(ctx context.Context, state, image string, platform 
 	// Resolve the immutable digest from our own snapshot even if another
 	// process retags this image before run starts extracting it.
 	return platformImage(idx, d, platform, "")
+}
+
+// remotePlatform returns the first of platforms that the image of a
+// registry has, or else the first.
+func remotePlatform(desc *remote.Descriptor, platforms []v1.Platform) (v1.Platform, error) {
+	if desc.MediaType.IsIndex() {
+		idx, err := desc.ImageIndex()
+		if err != nil {
+			return v1.Platform{}, err
+		}
+		m, err := idx.IndexManifest()
+		if err != nil {
+			return v1.Platform{}, err
+		}
+		for _, p := range platforms {
+			if slices.ContainsFunc(m.Manifests, func(d v1.Descriptor) bool { return d.Platform != nil && d.Platform.Satisfies(p) }) {
+				return p, nil
+			}
+		}
+	} else if desc.MediaType.IsImage() {
+		img, err := desc.Image()
+		if err != nil {
+			return v1.Platform{}, err
+		}
+		config, err := img.ConfigFile()
+		if err != nil {
+			return v1.Platform{}, err
+		}
+		for _, p := range platforms {
+			if config.OS == p.OS && config.Architecture == p.Architecture {
+				return p, nil
+			}
+		}
+	}
+	return platforms[0], nil
+}
+
+// registryKeychain is where the command finds the credentials of a registry:
+// Docker's, unless it was given others.
+func (cmd Command) registryKeychain() authn.Keychain {
+	if cmd.keychain != nil {
+		return cmd.keychain
+	}
+	return authn.DefaultKeychain
 }
 
 // familiarImage shortens a stored reference for display, for example

@@ -95,7 +95,8 @@ func TestDeleteImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	pull := func() {
-		must("image", "pull", appTag)
+		must("image", "pull", "--arch", "arm64", appTag)
+		// It has arm64's alone, which is pulled for an amd64 host too.
 		must("image", "pull", otherTag)
 		must("image", "tag", appTag, "registry.example.test/app:v2")
 		must("image", "tag", appTag, "elsewhere/app")
@@ -108,17 +109,18 @@ func TestDeleteImages(t *testing.T) {
 		_, err := os.Stat(path)
 		return err == nil
 	}
-	// A flattened file system for each image, as a run leaves it, what a run
-	// is still writing, and a blob that an earlier build of a tag left behind.
-	rootfs := func(img v1.Image) string {
-		return filepath.Join(state, "rootfs", mustDigest(t, img).Hex+".tar")
+	// The files of each image's disk, as a run leaves them, and what an
+	// older timmy flattened, what a run is still writing, and a blob that an
+	// earlier build of a tag left behind.
+	disk := func(img v1.Image, suffix string) string {
+		return filepath.Join(state, "rootfs", mustDigest(t, img).Hex+suffix)
 	}
 	orphan := blob(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0", 64)})
 	writing := filepath.Join(state, "rootfs", ".timmy-writing")
 	if err := os.MkdirAll(filepath.Dir(writing), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{rootfs(app), rootfs(other), orphan, writing} {
+	for _, path := range []string{disk(app, ".img"), disk(app, ".json"), disk(app, ".lock"), disk(app, ".tar"), disk(other, ".img"), disk(other, ".json"), orphan, writing} {
 		if err := os.WriteFile(path, []byte("data"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -147,7 +149,7 @@ func TestDeleteImages(t *testing.T) {
 	if err != nil || out != "registry.example.test/app:v2\n" || !strings.Contains(stderr, "Reclaimed 4B") {
 		t.Fatalf("delete a name: %q, %q, %v", out, stderr, err)
 	}
-	if exists(orphan) || !exists(blob(mustDigest(t, onlyApp))) || !exists(rootfs(app)) {
+	if exists(orphan) || !exists(blob(mustDigest(t, onlyApp))) || !exists(disk(app, ".img")) {
 		t.Fatal("deleting a name removed the image, or kept an unused blob")
 	}
 	// One that is not found does not keep the others, and can be ignored.
@@ -166,9 +168,9 @@ func TestDeleteImages(t *testing.T) {
 	}
 	for path, kept := range map[string]bool{
 		blob(mustDigest(t, index)): false, blob(mustDigest(t, app)): false, blob(mustDigest(t, onlyApp)): false,
-		rootfs(app): false, orphan: false,
+		disk(app, ".img"): false, disk(app, ".json"): false, disk(app, ".lock"): false, disk(app, ".tar"): false, orphan: false,
 		blob(mustDigest(t, shared)): true, blob(mustDigest(t, onlyOther)): true, blob(mustDigest(t, other)): true,
-		rootfs(other): true, writing: true,
+		disk(other, ".img"): true, disk(other, ".json"): true, writing: true,
 	} {
 		if exists(path) != kept {
 			t.Errorf("%s: kept %v, want %v", path, !kept, kept)
@@ -183,7 +185,7 @@ func TestDeleteImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := flatRootfs(t.TempDir(), img); err != nil {
+	if _, err := streamRootfs(io.Discard, img); err != nil {
 		t.Fatalf("image that shared a layer: %v", err)
 	}
 	if _, _, err := run("image", "tag", appTag, "again"); !errors.Is(err, errNoImage) {
@@ -196,7 +198,7 @@ func TestDeleteImages(t *testing.T) {
 		left, _ := filepath.Glob(filepath.Join(state, "images", "blobs", "*", "*"))
 		return len(left) == 0 && must("image", "list", "-q") == ""
 	}
-	if !empty() || exists(rootfs(other)) {
+	if !empty() || exists(disk(other, ".img")) || exists(disk(other, ".json")) {
 		t.Fatal("the store is not empty")
 	}
 	pull()
@@ -233,23 +235,25 @@ func TestPlatformOptions(t *testing.T) {
 		}
 		return pushed
 	}
+	// By default the host's platform.
 	out, stderr, err := run("image", "pull", source)
-	if err != nil || out != "" || stderr != "Pulling "+source+" for linux/arm64\n" {
+	if err != nil || out != "" || stderr != "Pulling "+source+" for "+hostPlatform().String()+"\n" {
 		t.Fatalf("pull: %q, %q, %v", out, stderr, err)
 	}
 	must("image", "tag", source, copy)
 	// The other platform has to be here to be pushed.
-	for _, args := range [][]string{{"image", "push", "--arch", "amd64", copy}, {"image", "pull", "--platform", "linux/s390x", source}, {"image", "pull", "-a", "riscv64", source}} {
+	other := otherPlatform(hostPlatform())
+	for _, args := range [][]string{{"image", "push", "--arch", other.Architecture, copy}, {"image", "pull", "--platform", "linux/s390x", source}, {"image", "pull", "-a", "riscv64", source}} {
 		if _, _, err := run(args...); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
-	amd64 := mustDigest(t, testImage(t, "amd64")).String()
-	must("image", "pull", "-a", "amd64", source)
-	if got := must("image", "push", "--platform", "linux/amd64", copy); got != "registry.example.test/copy@"+amd64+"\n" {
+	digest := mustDigest(t, testImage(t, other.Architecture)).String()
+	must("image", "pull", "-a", other.Architecture, source)
+	if got := must("image", "push", "--platform", other.String(), copy); got != "registry.example.test/copy@"+digest+"\n" {
 		t.Fatalf("push one platform: %q", got)
 	}
-	if pushed := remoteImage(); !pushed.MediaType.IsImage() || pushed.Digest.String() != amd64 {
+	if pushed := remoteImage(); !pushed.MediaType.IsImage() || pushed.Digest.String() != digest {
 		t.Fatalf("pushed platform: %v", pushed.Descriptor)
 	}
 	must("image", "push", copy)
@@ -262,7 +266,7 @@ func TestPlatformOptions(t *testing.T) {
 		t.Fatalf("platforms of an image: %+v, %v", listed, err)
 	}
 
-	for args, want := range map[string]string{"-a amd64 app": "amd64", "--arch arm64 app": "arm64", "--platform linux/amd64 -a arm64 app": "amd64", "--cwd /srv app": "arm64"} {
+	for args, want := range map[string]string{"-a amd64 app": "amd64", "--arch arm64 app": "arm64", "--platform linux/amd64 -a arm64 app": "amd64", "--cwd /srv app": hostPlatform().Architecture} {
 		o, err := parseRun(strings.Fields(args), io.Discard, "test")
 		if err != nil || o.platform.Architecture != want || (strings.Contains(args, "cwd") && o.workdir != "/srv") {
 			t.Errorf("run %s: %+v, %v", args, o, err)

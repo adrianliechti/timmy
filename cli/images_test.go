@@ -82,7 +82,7 @@ func TestImageCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	remote.DefaultTransport = online
-	run("image", "pull", source)
+	run("image", "pull", "--arch", "arm64", source)
 	run("image", "tag", source, dest)
 	if result := run("image", "list", "-q"); result != dest+"\n"+source+"\n" {
 		t.Fatalf("image list: %q", result)
@@ -144,6 +144,91 @@ func TestImageCommands(t *testing.T) {
 	}
 	if got, err := resolve("never", "arm64", source); err != nil || got != want {
 		t.Fatal(got, err)
+	}
+}
+
+// A run, a pull and a service default to the host's platform. An image
+// that has none for it runs, and is pulled, for the other, unless the
+// platform was asked for.
+func TestDefaultPlatform(t *testing.T) {
+	_, run := imageCLI(t)
+	host, other := hostPlatform(), otherPlatform(hostPlatform())
+	both := mutate.AppendManifests(empty.Index,
+		mutate.IndexAddendum{Add: testImage(t, other.Architecture), Descriptor: v1.Descriptor{Platform: &other}},
+		mutate.IndexAddendum{Add: testImage(t, host.Architecture), Descriptor: v1.Descriptor{Platform: &host}})
+	alone := testImage(t, other.Architecture)
+	const bothTag, aloneTag = "registry.example.test/both:v1", "registry.example.test/alone:v1"
+	cmd := Command{Stdout: io.Discard, Stderr: io.Discard}
+	if err := cmd.pushTags(t.Context(), both, mustDigest(t, both), []string{bothTag}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.pushTags(t.Context(), alone, mustDigest(t, alone), []string{aloneTag}); err != nil {
+		t.Fatal(err)
+	}
+	for args, want := range map[string]string{"app": host.Architecture, "--arch " + other.Architecture + " app": other.Architecture} {
+		if o, err := parseRun(strings.Fields(args), io.Discard, "test"); err != nil || o.platform.Architecture != want || o.eitherPlatform != (args == "app") {
+			t.Errorf("run %s: %+v, %v", args, o, err)
+		}
+	}
+	if b, err := parseBuild([]string{t.TempDir()}, nil, io.Discard, "test"); err != nil || !slices.Contains(b.Build, "platform="+host.String()) {
+		t.Errorf("build: %v, %v", b.Build, err)
+	}
+	_, stderr, err := run("image", "pull", aloneTag)
+	if want := "Pulling " + aloneTag + " for " + other.String() + "\n" + aloneTag + " has no " + host.String() + " variant, pulled " + other.String() + "\n"; err != nil || stderr != want {
+		t.Fatalf("pull of an image for the other platform: %q, %v", stderr, err)
+	}
+	if _, _, err := run("image", "pull", "--platform", host.String(), aloneTag); !errors.Is(err, errPlatform) {
+		t.Fatalf("pull of a platform that the image does not have: %v", err)
+	}
+	if _, stderr, err := run("image", "pull", bothTag); err != nil || stderr != "Pulling "+bothTag+" for "+host.String()+"\n" {
+		t.Fatalf("pull: %q, %v", stderr, err)
+	}
+	resolve := func(args ...string) (string, error) {
+		t.Helper()
+		o, err := parseRun(args, io.Discard, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := cmd.resolveRunImage(t.Context(), os.Getenv("TIMMY_HOME"), o)
+		if err != nil {
+			return "", err
+		}
+		config, err := img.ConfigFile()
+		return config.Architecture, err
+	}
+	asked := 0
+	offline := registryTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		w.WriteHeader(http.StatusForbidden)
+	})}
+	online := remote.DefaultTransport
+	remote.DefaultTransport = offline
+	defer func() { remote.DefaultTransport = online }()
+	// An image that has none for the host's platform runs the other's from
+	// the store, without asking the registry, unless the platform is asked for.
+	if arch, err := resolve(aloneTag); err != nil || arch != other.Architecture || asked != 0 {
+		t.Fatalf("run of an image for the other platform: %s, %v, %d requests", arch, err, asked)
+	}
+	if _, err := resolve("--platform", host.String(), "--pull", "never", aloneTag); !errors.Is(err, errPlatform) {
+		t.Fatalf("run of a platform that the image does not have: %v", err)
+	}
+	// One that has the host's in the registry is pulled for it, but for
+	// a run that may not pull.
+	remote.DefaultTransport = online
+	if _, _, err := run("image", "delete", bothTag); err != nil {
+		t.Fatal(err)
+	}
+	run("image", "pull", "--platform", other.String(), bothTag)
+	remote.DefaultTransport = offline
+	if arch, err := resolve("--pull", "never", bothTag); err != nil || arch != other.Architecture {
+		t.Fatalf("run of the other platform's that is here: %s, %v", arch, err)
+	}
+	if _, err := resolve(bothTag); err == nil || asked == 0 {
+		t.Fatalf("run of an image whose host platform is not here did not ask the registry: %v", err)
+	}
+	remote.DefaultTransport = online
+	if arch, err := resolve(bothTag); err != nil || arch != host.Architecture {
+		t.Fatalf("run of an image for both: %s, %v", arch, err)
 	}
 }
 
@@ -242,7 +327,7 @@ func TestRunProcessOverrides(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		spec, err := containerSpec(config, o, "")
+		spec, err := containerSpec(config, o, imageAccounts{})
 		if err != nil || !slices.Equal(spec.Process.Args, tc.want) || spec.Process.Cwd != tc.cwd {
 			t.Fatal(tc, spec, err)
 		}

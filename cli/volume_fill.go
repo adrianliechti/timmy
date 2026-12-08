@@ -2,7 +2,9 @@ package cli
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -16,40 +18,73 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// fillVolume gives an empty named volume the files that the image has at
-// target, as Docker does when it mounts one. archive is the image's file
-// system, and own records the owner of a file of the volume as a container
-// would see it. Two containers that mount the volume at once fill it once.
-func fillVolume(ctx context.Context, dir, name, archive, target string, own func(name string, uid, gid int)) error {
+// volumeFillScript defines fill_volume, with which a container's guest
+// sends the host the files of the image for a volume.
+//
+//go:embed volume_fill.sh
+var volumeFillScript string
+
+// claimVolumeFill returns the lock under which an empty named volume is
+// filled with the files that the image has where it is mounted, as Docker
+// does, or nil for a volume that has files. Two containers that mount the
+// volume at once fill it once: the second waits until the first has filled
+// it and closed the lock.
+func claimVolumeFill(ctx context.Context, dir, name string) (*flock.Flock, error) {
 	locks := filepath.Join(dir, ".fill")
 	if err := os.MkdirAll(locks, 0755); err != nil {
-		return err
+		return nil, err
 	}
 	lock := flock.New(filepath.Join(locks, name))
 	if _, err := lock.TryLockContext(ctx, 50*time.Millisecond); err != nil {
-		return err
+		return nil, err
 	}
-	defer lock.Close()
-	root, err := os.OpenRoot(filepath.Join(dir, name))
+	d, err := os.Open(filepath.Join(dir, name))
+	if err == nil {
+		var entries []os.DirEntry
+		entries, err = d.ReadDir(1)
+		d.Close()
+		if len(entries) > 0 {
+			lock.Close()
+			return nil, nil
+		}
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+// receiveVolumeFill copies into the volume at dir what the guest's
+// fill_volume sends: a line that says DIR and a tar archive of the
+// directory of the image, NONE, or ERROR and why. It answers OK once the
+// files are there. own records the owner of a file of the volume as a
+// container would see it.
+func receiveVolumeFill(c io.ReadWriter, dir string, own func(name string, uid, gid int)) error {
+	r := bufio.NewReader(c)
+	line, err := r.ReadString('\n')
 	if err != nil {
-		return err
+		return fmt.Errorf("the guest sent no files: %w", err)
 	}
-	defer root.Close()
-	d, err := root.Open(".")
-	if err != nil {
-		return err
+	switch line = strings.TrimSuffix(line, "\n"); {
+	case line == "DIR":
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		err = copyImageDir(r, root, own)
+		root.Close()
+		if err != nil {
+			return err
+		}
+	case line == "NONE":
+	case strings.HasPrefix(line, "ERROR "):
+		return errors.New(strings.TrimPrefix(line, "ERROR "))
+	default:
+		return fmt.Errorf("invalid guest reply %q", line)
 	}
-	entries, err := d.ReadDir(1)
-	d.Close()
-	if len(entries) > 0 || (err != nil && !errors.Is(err, io.EOF)) {
-		return err
-	}
-	f, err := os.Open(archive)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return copyImageDir(f, target, root, own)
+	_, err = io.WriteString(c, "OK\n")
+	return err
 }
 
 // imageEntryName is the name of an entry of an image's file system,
@@ -58,48 +93,20 @@ func imageEntryName(name string) string {
 	return strings.TrimPrefix(path.Clean("/"+name), "/")
 }
 
-// resolveImagePath follows the symbolic links of an image's file system in
-// target, as the container would, and returns the directory that it names
-// relative to the root. It reports false for a loop.
-func resolveImagePath(links map[string]string, target string) (string, bool) {
-	parts := strings.Split(target, "/")
-	resolved := ""
-	for hops := 0; len(parts) > 0; {
-		part := parts[0]
-		parts = parts[1:]
-		switch part {
-		case "", ".":
-			continue
-		case "..":
-			if resolved = path.Dir(resolved); resolved == "." {
-				resolved = ""
-			}
-			continue
-		}
-		next := path.Join(resolved, part)
-		link, ok := links[next]
-		if !ok {
-			resolved = next
-			continue
-		}
-		if hops++; hops > 40 {
-			return "", false
-		}
-		if path.IsAbs(link) {
-			resolved = ""
-		}
-		parts = append(strings.Split(link, "/"), parts...)
+// copyImageDir copies a directory of the image's file system, read from a
+// tar archive with names relative to it, into dst. The root of dst takes
+// the mode and the owner of the directory, as in Docker. Devices and other
+// special files are left out, and so are hard links to files that the
+// archive does not have.
+func copyImageDir(archive io.Reader, dst *os.Root, own func(name string, uid, gid int)) error {
+	// A directory gets its mode and times once what it holds is there.
+	type dirInfo struct {
+		name string
+		mode fs.FileMode
+		time time.Time
 	}
-	return resolved, true
-}
-
-// copyImageDir copies the directory of the image's file system at target,
-// read from its tar archive, into dst. The archive is read twice: first for
-// the symbolic links that target may go through, then for the files. The
-// root of dst takes the mode and the owner of the directory, as in Docker.
-// Devices and other special files are left out.
-func copyImageDir(archive io.ReadSeeker, target string, dst *os.Root, own func(name string, uid, gid int)) error {
-	links := map[string]string{}
+	var dirs []dirInfo
+	copied := map[string]bool{}
 	tr := tar.NewReader(archive)
 	for {
 		h, err := tr.Next()
@@ -109,46 +116,12 @@ func copyImageDir(archive io.ReadSeeker, target string, dst *os.Root, own func(n
 		if err != nil {
 			return err
 		}
-		if h.Typeflag == tar.TypeSymlink {
-			links[imageEntryName(h.Name)] = h.Linkname
-		}
-	}
-	source, ok := resolveImagePath(links, target)
-	if !ok {
-		return fmt.Errorf("too many symbolic links in %s", target)
-	}
-	if source == "" {
-		return nil // Not the whole file system.
-	}
-	if _, err := archive.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	// A directory gets its mode and times once what it holds is there.
-	type dirInfo struct {
-		name string
-		mode fs.FileMode
-		time time.Time
-	}
-	var dirs []dirInfo
-	tr = tar.NewReader(archive)
-	for {
-		h, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		name := imageEntryName(h.Name)
-		rel, under := strings.CutPrefix(name, source+"/")
-		if name == source {
-			rel, under = ".", true
-		}
-		if !under {
-			continue
-		}
-		if rel == "." && h.Typeflag != tar.TypeDir {
-			return nil // Docker only fills a volume from a directory.
+		rel := imageEntryName(h.Name)
+		if rel == "" {
+			rel = "."
+			if h.Typeflag != tar.TypeDir {
+				continue
+			}
 		}
 		local := filepath.FromSlash(rel)
 		mode := h.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
@@ -183,14 +156,14 @@ func copyImageDir(archive io.ReadSeeker, target string, dst *os.Root, own func(n
 			if err != nil {
 				return err
 			}
+			copied[rel] = true
 		case tar.TypeSymlink:
 			if err := dst.Symlink(h.Linkname, local); err != nil {
 				return err
 			}
 		case tar.TypeLink:
-			// Only a link to a file that is copied as well.
-			old, linked := strings.CutPrefix(imageEntryName(h.Linkname), source+"/")
-			if !linked {
+			old := imageEntryName(h.Linkname)
+			if !copied[old] {
 				continue
 			}
 			if err := dst.Link(filepath.FromSlash(old), local); err != nil {

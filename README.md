@@ -18,7 +18,7 @@ timmy build --tag myapp:dev
 timmy run --rm myapp:dev
 ```
 
-Builds, runs, and pulls default to `linux/arm64`. Use `--arch amd64` or `--platform linux/amd64` for AMD64. Containers run in the foreground and are removed on exit.
+Builds, runs, and pulls default to the platform of the host's processor, `linux/arm64` or `linux/amd64`: Roomette runs most of the code of its images as it is, and rewrites every instruction of the other's. A run or a pull of an image that has no variant for the host's platform takes the other's, which runs as well, and says so. Use `--arch amd64` or `--platform linux/amd64` to choose one. Containers run in the foreground and are removed on exit.
 
 A container shares the host's `localhost`, as one with the host's network does in Docker, for TCP and UDP, over `127.0.0.1` and `::1`. It reaches a server on port 4242 of the host at `http://localhost:4242`, and what it listens on is on the host's `localhost` at the same port, within about a second, also where it listens on its own loopback only. A port belongs to the side that listens on it: where both do, each side reaches its own, and a port that neither has is refused. For UDP the host has the ports that a program chose itself (below 32768).
 
@@ -30,7 +30,7 @@ timmy run --rm --network private myapp:dev # a localhost of its own
 
 `--publish` gives a container's port another port, or all addresses of the host. A port below 1024 that the host does not let timmy open stays the container's: publish it at another. `--network private` gives the container a `localhost` of its own: the host reaches only its published ports, and it reaches the host's loopback by a name that `--add-host NAME:host-gateway` gives it.
 
-Behind a company's proxy, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's addresses, and for a service of `compose run` the names of the other services, to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. `RUN` instructions trust them too. While a step runs, those that the image's bundle lacks are at its end (`/etc/ssl/certs/ca-certificates.crt`, or another distribution's bundle), and `NODE_EXTRA_CA_CERTS` names the bundle for Node.js unless the image sets it. Then they come out again: the bundle gets its content and time back, so the step's layer does not have it, and a copy of it that the step made, under a name with `.crt`, `.pem`, `.cer`, `cert`, or `bundle`, such as one for a `scratch` stage, loses them too. A step that remakes the bundle, with `update-ca-certificates` or by installing `ca-certificates`, has the image's alone for the rest of that step. Java's keystore and Python's `certifi` have roots of their own and get none. `timmy build --no-host-certificates` keeps them out of `RUN` steps. Containers of `run` and `compose` keep their images' own certificates.
+Behind a company's proxy, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's addresses, and for a service of `compose run` the names of the other services, to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. `RUN` instructions trust them too. While a step runs, those that the image's bundle lacks are at its end (`/etc/ssl/certs/ca-certificates.crt`, or another distribution's bundle), and `NODE_EXTRA_CA_CERTS` names the bundle for Node.js unless the image sets it. Then they come out again: the bundle gets its content and time back, so the step's layer does not have it, and a copy of it that the step made, under a name with `.crt`, `.pem`, `.cer`, `cert`, or `bundle`, such as one for a `scratch` stage, loses them too. A step that remakes the bundle, with `update-ca-certificates` or by installing `ca-certificates`, has the image's alone for the rest of that step. Java's keystore and Python's `certifi` have roots of their own and get none. `timmy build --no-host-certificates` keeps them out of `RUN` steps; the builds of `timmy daemon` (`docker build`, `docker compose build`) always have them. Containers of `run`, `compose` and `timmy daemon` keep their images' own certificates.
 
 `--volume` and `--mount` mount a host directory or a named volume into the container, and `--tmpfs` a file system in memory. `--read-only` keeps the container from changing the files of its image, except below the volumes that the image declares. Each of those starts as a copy in memory of the image's files there. `--init` starts the command under tini, which passes signals on to it and reaps the processes that end. `--hostname` names the container, and `--add-host` adds a name to its `/etc/hosts`, where `host-gateway` is the host.
 
@@ -38,6 +38,19 @@ Behind a company's proxy, builds and containers use the host's proxy servers: th
 timmy run --rm --read-only --tmpfs /tmp --mount type=bind,source=.,target=/src,readonly alpine ls /src
 timmy run --rm --init --add-host api:host-gateway myapp:dev
 ```
+
+## CPUs and memory
+
+Every container and every build has a guest of its own. A container's has 1 CPU and 2 GiB of memory, and a build's half of the host's CPUs, at least 2 and at most 16, and 4 GiB. `--cpus` and `--memory` of `run` and `build` give it others: 1 to 16 CPUs, where a fraction counts as a whole CPU, and 64 MiB to 128 GiB.
+
+```sh
+timmy run --rm --cpus 4 --memory 8g myapp:dev
+timmy build --cpus 8 --memory 8g --tag myapp:dev
+```
+
+Each CPU of a guest is a thread of the host, which sleeps while the guest has nothing for it to do, but CPUs are not free. A guest starts later with each: on a mostly idle 4-core x86-64 Linux host, `timmy run --rm alpine true` took 0.40 s with one CPU, 0.47 s with two and 0.48 s with four. Each CPU translates the code that it runs for itself, and a guest with more CPUs than the host has free waits for them: on that host, busy with other work, `go build -a std` in a container took 480 s with one CPU, 474 s with two and 634 s with four, and with four twice as much of the host's CPU time as with one. A container has one, and `--cpus` gives more to a server whose workers, or a program whose children, should run side by side. A build, of which BuildKit runs as many steps at once as it has CPUs, has half of the host's.
+
+A guest takes the host's memory only for the pages that it uses, and with up to 4 GiB it starts as fast as with less; with 8 GiB, `alpine true` took 0.07 s longer. On Windows, though, all of a guest's memory counts against what the system can commit from the moment the guest starts, used or not: a Compose project of ten services commits 20 GiB. Give such services less with `mem_limit`. On an ARM64 host the x86-64 code of a guest with several CPUs runs on all of them at once, in x86-64's order of memory accesses, which makes the translated code about 30 % larger than with one CPU.
 
 ## Images
 
@@ -67,6 +80,8 @@ The registry credentials are the ones of Docker, in `~/.docker` or `DOCKER_CONFI
 timmy image save --output myapp.tar myapp:dev
 timmy image load --input myapp.tar
 ```
+
+The first container of an image unpacks its files once, in a guest of its own that reads them as timmy merges the image's layers, onto a disk that stays in the storage directory. Containers of the image start from that disk and write to a copy-on-write layer of their own, which goes with the container, so several of one image share the disk and none sees what another changes. A later container of `python:3.13-slim` starts in about half the time that unpacking the image for each run took, and the first one a little sooner as well. The disks of the eight images used last are kept, each a little larger than its image unpacked.
 
 Use `timmy COMMAND --help` for the options. Set `TIMMY_HOME` to change the local storage directory from `~/.timmy`.
 
@@ -151,12 +166,57 @@ What differs from Docker Compose:
 - There is no detached mode, and no command to list, stop or enter the services of a running project.
 - A project has one network. `networks` and their options are not read, but for the aliases that a service has there, which are names of the service.
 - Health checks do not run. A service that waits for another to be healthy starts as soon as that one has started.
-- Each service runs once: `scale` and `deploy` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
+- Each service runs once: `scale` and `deploy.replicas` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
+- A service's guest has its CPUs and its memory, and nothing to share them out or limit them further: reservations, `pids_limit`, `cpu_shares`, `mem_reservation` and the other settings of resources are ignored.
 - A config or secret that is `external` or has a driver is an error, and the `secrets` of a build are ignored.
+
+A service's guest has the CPUs and the memory of its `cpus` and `mem_limit`, or of `deploy.resources.limits`, and otherwise those of a container of `run`. A service that names no `platform` runs the host's, and an image that has none for it the other's, as `run` does; one that is built is built for the host's. The builds of `compose run` and `compose build` have the builder of `timmy build`, whose CPUs and memory `compose build --cpus` and `--memory` set.
 
 `init`, `read_only` and `tmpfs` work as `--init`, `--read-only` and `--tmpfs` of `run` do, and so does a volume of type `tmpfs`. A volume without a source is part of the container's own file system. When the service is `read_only`, it is a copy in memory of the image's files there, which the service can change.
 
 Named volumes are [volumes](#volumes) named after the project and the volume, such as `myapp_data`. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
+
+## Docker API
+
+`timmy daemon` serves the Docker Engine API, so that `docker`, `docker compose`, Testcontainers and other clients of Docker run their containers with timmy. It runs in the foreground and listens on `docker.sock` in the storage directory, or on Windows on the named pipe `//./pipe/timmy`. Only you can open either.
+
+```sh
+timmy daemon
+export DOCKER_HOST=unix://$HOME/.timmy/docker.sock
+docker run --rm -it alpine
+docker compose up --build --wait
+```
+
+A context of its own keeps `DOCKER_HOST` as it is: `docker context create timmy --docker host=unix://$HOME/.timmy/docker.sock` and `docker context use timmy`. `--host` listens elsewhere: `unix://PATH`, `npipe:////./pipe/NAME`, or `tcp://127.0.0.1:PORT`, which has neither TLS nor a login, so whoever reaches it runs containers with your files. The daemon speaks version 1.47 of the API, and clients of version 1.24 and later talk to it.
+
+Press Ctrl-C to stop the daemon. Each container that runs gets its stop signal and its stop timeout, by default ten seconds, to exit. Containers, with their files and logs, networks and volumes stay for the next daemon, which starts again the containers whose restart policy is `always`, or `unless-stopped` where they were not stopped.
+
+Each container runs in a guest of its own, as one of `timmy run` does, and the guests run in the daemon's process. A container starts from its image's disk and keeps what it changes in a copy-on-write layer of its own below `containers` in the storage directory, with its log beside it: when it runs again, also with the next daemon, it has the files that it changed. A link to the image's disk beside them keeps that disk until the container is removed. `docker exec` and health checks run processes in the container's guest, beside its own. `--cpus` and `--memory`, and in Compose `cpus`, `mem_limit` and `deploy.resources.limits`, are its guest's CPUs and memory, as with `timmy run`: by default 1 CPU and 2 GiB, where a fraction of a CPU counts as a whole one. Images are timmy's: `docker pull`, `docker images` and `timmy image list` see the same ones, and the volumes are those of `timmy volume`.
+
+A network is one as a project of `timmy compose run` has: the containers on it reach each other by name, by alias and by their short ID, on any port, and the host reaches them through the ports that they publish. `bridge`, the default, is such a network, `host` shares the host's `localhost` as `timmy run` does, and `none` has no network at all.
+
+`docker build` and the builds of `docker compose` run BuildKit in a guest of its own, of the size and with the cache of `timmy build`'s. It starts with the first build and stops two minutes after the last one, and `timmy build` with the same storage directory waits for it to stop. The image goes to timmy's images, and with `--push` the daemon pushes it from there with your credentials of `docker login`, also to a registry on the host's `localhost`.
+
+These work with `docker` 29 and `docker compose` 5:
+
+- `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `wait`, `attach`, `logs`, `exec`, `ps` and its filters, `inspect`, `top`, `port`, `rename`, `cp`, `update` of the restart policy, CPUs and memory, and `container prune`. `run` with `-i`, `-t`, `-d`, `--rm`, `-e`, `-w`, `-u`, `--entrypoint`, `--name`, `--hostname`, `--add-host`, `-p`, `-P`, `-v`, `--mount`, `--tmpfs`, `--read-only`, `--init`, `--cpus`, `--memory`, `--restart`, `--stop-signal`, `--stop-timeout`, `--health-cmd` and the other options of health checks, `--network`, `--network-alias` and `--platform`.
+- `pull`, `push`, `login`, `images`, `image inspect`, `history`, `tag`, `rmi`, `image prune`, `save`, `load`, `build` and `buildx build` with `--push`, `--output` and `--platform`.
+- `volume` and `network` with `create`, `ls`, `inspect`, `rm` and `prune`, and `network connect` and `disconnect`.
+- `version`, `info`, `events`, `system df` and `context`.
+- `compose up` with `-d`, `--build` and `--wait`, `depends_on` with `service_healthy`, and `compose down`, `ps`, `logs`, `exec`, `run`, `stop`, `start`, `restart` and `build`.
+- Testcontainers for Go, with `TESTCONTAINERS_RYUK_DISABLED=true`, and `devcontainer up` and `exec` of the Dev Containers CLI.
+
+What differs from Docker:
+
+- A container is on one network: of those it has, the one of highest `gw_priority`, then one other than `bridge`, then the first by name. A container that runs is neither connected to a network nor disconnected from one.
+- Containers share nothing but networks and volumes: `--network container:NAME` is refused, and `--pid`, `--ipc`, `--device`, `--privileged` and `--cap-add` are ignored. A Unix socket of the host, such as the daemon's own, cannot be mounted into a container, so Testcontainers' Ryuk does not start.
+- `pause`, `unpause`, `commit`, `export`, `import`, `diff`, `search`, plugins and swarm mode, with its services, stacks, secrets and configs, are not supported.
+- A build's `FROM` images come from their registries: an image that is only among timmy's images, built or loaded, is not a base for another build. The legacy builder, `DOCKER_BUILDKIT=0`, is not supported, and `builder prune` frees nothing.
+- `docker cp` with a container that does not run starts a guest of its own for each request, which takes about a quarter of a second, and a start of the container waits for it. That guest has the container's files, but not its volumes.
+- `docker stats` reports the CPUs and the memory of the guest, and no usage. The process IDs of `top` are those in the guest.
+- On Windows the daemon listens on its named pipe, which no Docker client has been tried with yet.
+- Logs have one driver, timmy's: a file of up to 16 MB, or the `max-size` of `--log-opt`, and the one before it. Other drivers and options are ignored. Events are kept in memory, the last thousand.
+- Volumes have no drivers or options, and networks no subnets or drivers of their own.
 
 ## Development
 

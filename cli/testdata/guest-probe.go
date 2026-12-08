@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,25 @@ func main() {
 		fmt.Println(runtime.GOARCH, "stdout")
 		fmt.Fprintln(os.Stderr, runtime.GOARCH, "stderr")
 		os.Exit(23)
+	case "echo-lines":
+		// Each line as it comes, as a shell answers a command.
+		input := bufio.NewScanner(os.Stdin)
+		for input.Scan() {
+			fmt.Println(input.Text())
+		}
+	case "keep":
+		// What docker cp gave the container, and what each of its runs
+		// added to a file of its own.
+		data, err := os.ReadFile("/copied/hello")
+		check(err)
+		f, err := os.OpenFile("/kept", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		check(err)
+		_, err = f.WriteString("run\n")
+		check(err)
+		check(f.Close())
+		kept, err := os.ReadFile("/kept")
+		check(err)
+		fmt.Print(string(data), string(kept))
 	case "echo-input":
 		_, err := io.Copy(os.Stdout, os.Stdin)
 		check(err)
@@ -72,6 +92,19 @@ func main() {
 		for _, address := range os.Args[2:] {
 			call(address)
 		}
+	case "resources":
+		// The CPUs that the container may run on, as nproc counts them,
+		// and the memory that its kernel has, into a file if one is named.
+		meminfo, err := os.ReadFile("/proc/meminfo")
+		check(err)
+		var memory int64
+		_, err = fmt.Sscanf(string(meminfo), "MemTotal: %d kB", &memory)
+		check(err)
+		line := fmt.Sprintln(runtime.NumCPU(), "CPUs", memory, "kB")
+		if len(os.Args) == 3 {
+			check(os.WriteFile(os.Args[2], []byte(line), 0644))
+		}
+		fmt.Print(line)
 	case "refused":
 		// Nothing is at these addresses for the container.
 		for _, address := range os.Args[2:] {

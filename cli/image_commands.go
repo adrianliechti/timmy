@@ -54,7 +54,7 @@ func (cmd Command) imageCommand(ctx context.Context, args []string) error {
 		usage = "IMAGE [IMAGE...]"
 	case "pull":
 		usage = "[OPTIONS] REFERENCE"
-		platform.add(f, "Platform to pull, default linux/arm64")
+		platform.add(f, "Platform to pull, default the host's, "+hostPlatform().String())
 	case "push":
 		usage = "[OPTIONS] REFERENCE"
 		platform.add(f, "Push only this platform, default all that are here")
@@ -102,7 +102,7 @@ func (cmd Command) imageCommand(ctx context.Context, args []string) error {
 		}
 	case "pull":
 		if f.NArg() == 1 {
-			p, err := platform.get("linux/arm64")
+			p, err := platform.get(hostPlatform().String())
 			if err != nil {
 				return err
 			}
@@ -110,8 +110,20 @@ func (cmd Command) imageCommand(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			_, err = cmd.pullImage(ctx, state, ref.String(), *p)
-			return err
+			// An image without a variant for the host's platform has its
+			// other, which runs as well, if slower.
+			platforms := []v1.Platform{*p}
+			if !platform.chosen() {
+				platforms = append(platforms, otherPlatform(*p))
+			}
+			img, err := cmd.pullImage(ctx, state, ref.String(), platforms...)
+			if err != nil {
+				return err
+			}
+			if variant, other := otherVariant(img, *p); other {
+				fmt.Fprintf(cmd.Stderr, "%s has no %s variant, pulled %s\n", familiarImage(ref.String()), p.String(), variant.String())
+			}
+			return nil
 		}
 	case "push":
 		if f.NArg() == 1 {

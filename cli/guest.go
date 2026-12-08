@@ -45,7 +45,8 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	if err != nil {
 		return err
 	}
-	cfg := roomette.Config{Kernel: kernel, Console: cmd.Stderr}
+	size := j.Size.or(buildSize())
+	cfg := roomette.Config{Kernel: kernel, Console: cmd.Stderr, CPUs: size.cpus, Memory: size.memory}
 	// BuildKit trusts the host's certificate authorities too, such as a
 	// company's, when it pulls images and fetches files.
 	cfg.Certificates, _ = hostCertificates()
@@ -83,9 +84,12 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	}
 	cfg.InitFiles = initFiles()
 	if j.Build != nil {
-		// BuildKit pulls and fetches through the host's proxy servers.
+		// BuildKit pulls and fetches through the host's proxy servers, and
+		// runs as many steps at once as the guest has CPUs.
 		args := append([]string{"env"}, roomette.Proxies(os.Environ())...)
-		// So do RUN steps, unless the build keeps them out.
+		args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", cfg.CPUs), "TIMMY_PLATFORMS="+builderPlatforms())
+		// RUN steps trust the host's certificate authorities too, unless
+		// the build keeps them out.
 		if !j.NoHostCertificates {
 			args = append(args, "TIMMY_RUN_CERTIFICATES=1")
 		}
@@ -94,8 +98,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		for i, arg := range args {
 			quoted[i] = shQuote(arg)
 		}
-		cfg.InitFiles["timmy-worker"] = []byte(workerScript)
-		cfg.InitFiles["timmy-runtime"] = runtimeScript
+		addBuilderFiles(cfg.InitFiles)
 		cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	} else {
 		cfg.InitFiles["timmy-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/vdd\n")
@@ -131,6 +134,12 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		return err
 	}
 	return extractResult(out, j.Result)
+}
+
+// builderPlatforms are the platforms of BuildKit's worker, the host's
+// first: what a build that names none is for.
+func builderPlatforms() string {
+	return hostPlatform().String() + " " + otherPlatform(hostPlatform()).String()
 }
 
 func prepareCacheDisk(path, tmp string, kernel []byte) error {
@@ -343,6 +352,15 @@ func (disks *guestDisks) open(path string, readonly bool, capacity int64) error 
 	// are still consistent, but the newest writes may be missing.
 	*disks = append(*disks, roomette.Disk{File: f, Size: capacity, ReadOnly: readonly, Sync: roomette.SyncOrdered})
 	return nil
+}
+
+// addBuilderFiles adds to the init files of a guest the scripts that BuildKit's
+// worker needs: the worker itself, and the runtime that it puts between
+// BuildKit and crun. A guest that builds, for timmy build or for timmy
+// daemon, has both.
+func addBuilderFiles(files map[string][]byte) {
+	files["timmy-worker"] = []byte(workerScript)
+	files["timmy-runtime"] = runtimeScript
 }
 
 func initFiles() map[string][]byte {

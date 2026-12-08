@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"archive/tar"
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	_ "embed"
@@ -28,7 +26,6 @@ import (
 	"github.com/adrianliechti/timmy/internal/share"
 	"github.com/gofrs/flock"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/moby/sys/user"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -60,7 +57,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	// service of compose run comes with its part in its project's network,
 	// which has its ports already and outlasts its restarts.
 	netw := o.network
-	if netw == nil {
+	if netw == nil && !o.offline {
 		if netw, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
 			return err
 		}
@@ -83,35 +80,44 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
+	if variant, other := otherVariant(img, o.platform); other {
+		fmt.Fprintf(cmd.Stderr, "%s has no %s variant, running %s\n", familiarImage(o.image), o.platform.String(), variant.String())
+	}
 	tmp, err := os.MkdirTemp(state, ".run-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	archive, err := flatRootfs(state, img)
-	if err != nil {
-		return err
-	}
-	spec, err := containerSpec(config.Config, o, archive)
-	if err != nil {
-		return err
-	}
 	var disks guestDisks
 	defer disks.close()
 	kernel, err := disks.boot()
 	if err != nil {
 		return err
 	}
-	disk := filepath.Join(tmp, "data.img")
-	if err = prepareCacheDisk(disk, tmp, kernel); err != nil {
+	// The container starts from the image's disk, and writes to a delta of
+	// its own over it. A container of the daemon keeps its delta, and a
+	// link to the image's disk, in a directory of its own.
+	dir := cmp.Or(o.dir, tmp)
+	var image string
+	var accounts imageAccounts
+	if o.dir != "" {
+		image, accounts, err = cmd.keptRootfs(ctx, state, img, o.dir, tmp)
+	} else {
+		image, accounts, err = cmd.rootfsDisk(ctx, state, img, tmp)
+	}
+	if err != nil {
 		return err
 	}
-	if err = disks.open(disk, false, 0); err != nil {
+	spec, err := containerSpec(config.Config, o, accounts)
+	if err != nil {
 		return err
 	}
-	if err = disks.open(archive, true, 0); err != nil {
+	root, closeRoot, err := rootfsOverlay(image, filepath.Join(dir, "rootfs.delta"), o.dir != "")
+	if err != nil {
 		return err
 	}
+	defer closeRoot()
+	disks = append(disks, root)
 	// Keep output configured until both guest streams have drained, even if
 	// stdin finishes first.
 	if o.tty {
@@ -146,6 +152,11 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	files := initFiles()
 	var setup strings.Builder
+	if o.offline {
+		// A guest without a network has no servers of names either, but
+		// the container has the file, as in Docker.
+		setup.WriteString("[ -e /etc/resolv.conf ] || : >/etc/resolv.conf\n")
+	}
 	if len(o.hosts) > 0 {
 		files["timmy-hosts"] = []byte(strings.Join(o.hosts, "\n") + "\n")
 		setup.WriteString("cat /run/kw-lower/timmy-hosts >>/etc/hosts\n")
@@ -155,11 +166,14 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	mountFiles(o.files, files, spec, &setup)
-	if err = services.mountVolumes(state, archive, o.volumes, spec, &setup); err != nil {
+	if err = services.mountVolumes(state, o.volumes, spec, &setup); err != nil {
 		return err
 	}
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
 		return err
+	}
+	if o.attach != nil {
+		o.attach(&services, spec, accounts)
 	}
 	data, err := json.Marshal(spec)
 	if err != nil {
@@ -167,6 +181,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	files["timmy-spec"] = data
 	files["timmy-container"] = []byte("set -eu\n" + setup.String() + containerScript)
+	files["timmy-exec"] = []byte(execScript)
 	// The script runs with its streams to the host open, as the file
 	// descriptors that it uses them by.
 	files["timmy-job"] = []byte("exec kwbox vsock open " + strings.Join(services.streams, " ") + " -- /bin/bash /run/kw-lower/timmy-container\n")
@@ -175,8 +190,9 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer log.Close()
+	size := o.size.or(containerSize)
 	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Loopback: o.loopback, Sockets: sockets,
-		Shares: services.mounts, InitFiles: files})
+		Shares: services.mounts, InitFiles: files, CPUs: size.cpus, Memory: size.memory})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
 	}
@@ -234,7 +250,7 @@ func containerEnv(image, overrides []string, tty bool) []string {
 	return result
 }
 
-func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, error) {
+func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Spec, error) {
 	cmd := c.Cmd
 	if o.entrypoint != nil {
 		c.Entrypoint = o.entrypoint
@@ -265,42 +281,9 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 	if o.user != "" {
 		c.User = o.user
 	}
-	var id specs.User
-	if c.User != "" {
-		f, err := os.Open(archive)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		account := map[string][]byte{}
-		tr := tar.NewReader(f)
-		for len(account) < 2 {
-			h, err := tr.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			name := path.Clean(h.Name)
-			if (name == "etc/passwd" || name == "etc/group") && h.Typeflag == tar.TypeReg {
-				if h.Size > 16<<20 {
-					return nil, fmt.Errorf("image %s is too large", h.Name)
-				}
-				account[name], err = io.ReadAll(tr)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(account["etc/passwd"]), bytes.NewReader(account["etc/group"]))
-		if err != nil {
-			return nil, fmt.Errorf("image user %q: %w", c.User, err)
-		}
-		id.UID, id.GID = uint32(u.Uid), uint32(u.Gid)
-		for _, g := range u.Sgids {
-			id.AdditionalGids = append(id.AdditionalGids, uint32(g))
-		}
+	id, err := accounts.user(c.User)
+	if err != nil {
+		return nil, err
 	}
 	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"}
 	capabilities := &specs.LinuxCapabilities{Bounding: caps}
@@ -410,12 +393,14 @@ type guestServices struct {
 	mounts  []roomette.Share
 	shares  []*share.Share
 	volumes []*flock.Flock // The locks of the named volumes, shared with other containers.
+	fills   []*flock.Flock // The locks of the volumes that the guest fills.
 	started func()         // Called when the guest reports the container's process.
 
 	// The status connection also carries a stop request to the guest, from
 	// when the container's process exists until it has exited.
 	mu      sync.Mutex
 	control net.Conn
+	execs   int // The processes that the host had run beside the container's.
 }
 
 // requestStop has the guest send signal to the container's process. It
@@ -438,6 +423,9 @@ func (s *guestServices) close() {
 		share.Close()
 	}
 	for _, lock := range s.volumes {
+		lock.Close()
+	}
+	for _, lock := range s.fills {
 		lock.Close()
 	}
 }
@@ -490,7 +478,12 @@ func mountFiles(files []containerFile, init map[string][]byte, spec *specs.Spec,
 	}
 }
 
-func (services *guestServices) mountVolumes(state, archive string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
+// mountVolumes gives the container its volumes. The guest fills an empty
+// named volume with the files that the image has where it is mounted, before
+// it mounts the volume, through a stream of its own from file descriptor 8
+// on.
+func (services *guestServices) mountVolumes(state string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
+	filled := map[string]bool{}
 	for i, v := range volumes {
 		source := v.source
 		if v.named {
@@ -512,8 +505,9 @@ func (services *guestServices) mountVolumes(state, archive string, volumes []vol
 			return err
 		}
 		services.shares = append(services.shares, s)
-		if v.named && !v.nocopy {
-			if err := fillVolume(services.ctx, filepath.Join(state, "volumes"), v.source, archive, v.target, s.Own); err != nil {
+		if v.named && !v.nocopy && !filled[v.source] {
+			filled[v.source] = true
+			if err := services.fillVolume(state, v, s, setup); err != nil {
 				return fmt.Errorf("fill volume %s: %w", v.source, err)
 			}
 		}
@@ -533,6 +527,35 @@ func (services *guestServices) mountVolumes(state, archive string, volumes []vol
 	sort.SliceStable(spec.Mounts, func(i, j int) bool {
 		return strings.Count(path.Clean(spec.Mounts[i].Destination), "/") < strings.Count(path.Clean(spec.Mounts[j].Destination), "/")
 	})
+	return nil
+}
+
+// fillVolume has the guest fill the named volume v, which s shares, if it
+// is empty.
+func (services *guestServices) fillVolume(state string, v volume, s *share.Share, setup *strings.Builder) error {
+	dir := filepath.Join(state, "volumes")
+	lock, err := claimVolumeFill(services.ctx, dir, v.source)
+	if lock == nil {
+		return err
+	}
+	services.fills = append(services.fills, lock)
+	fd := 8 + len(services.fills) - 1
+	_, err = services.start(fd, func(c net.Conn) error {
+		defer lock.Close()
+		if err := receiveVolumeFill(c, filepath.Join(dir, v.source), s.Own); err != nil {
+			err = fmt.Errorf("fill volume %s: %w", v.source, err)
+			services.cancel(err)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(services.fills) == 1 {
+		setup.WriteString(volumeFillScript)
+	}
+	fmt.Fprintf(setup, "fill_volume /data/container/rootfs %s %d\nexec %d>&-\n", shQuote(v.target), fd, fd)
 	return nil
 }
 

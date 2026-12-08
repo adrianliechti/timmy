@@ -26,6 +26,7 @@ type job struct {
 	NoHostCertificates bool
 	Disk               string
 	Result             string
+	Size               guestSize // The builder's CPUs and memory, where not the default.
 }
 
 type buildOptions struct {
@@ -55,9 +56,11 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	file := f.StringP("file", "f", "", "Dockerfile path, or - for stdin (default CONTEXT/Dockerfile)")
 	buildArgs := f.StringArray("build-arg", nil, "Build argument NAME[=VALUE] (repeatable)")
 	target := f.String("target", "", "Build up to the named Dockerfile stage")
-	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default linux/arm64")
+	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default the host's, "+hostPlatform().String())
 	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
 	builder := f.String("builder", "roomette", "BuildKit worker in the Roomette guest")
+	var size sizeFlags
+	size.add(f, "CPUs of the builder's guest, up to 16 (default half of the host's)", "Memory of the builder's guest, such as 8g (default 4g)")
 	output := f.StringP("output", "o", "", "Export an OCI archive, e.g. type=oci,dest=image.tar")
 	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
 	noCache := f.Bool("no-cache", false, "Build without cached layers")
@@ -80,10 +83,13 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	if *builder != "roomette" {
 		return b, fmt.Errorf("unknown builder %q (available builder: roomette)", *builder)
 	}
+	var err error
+	if b.Size, err = size.get(); err != nil {
+		return b, err
+	}
 	if b.push && len(*tags) == 0 {
 		return b, errors.New("--push requires at least one --tag")
 	}
-	var err error
 	b.ContextDir, err = filepath.Abs(context)
 	if err != nil {
 		return b, err
@@ -134,7 +140,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		}
 	}
 	if len(wanted) == 0 {
-		wanted = []string{"linux/arm64"}
+		wanted = []string{hostPlatform().String()}
 	}
 	dockerfileDir := "/run/timmy-context"
 	if *file != "" {
