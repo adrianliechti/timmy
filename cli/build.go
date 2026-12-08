@@ -53,7 +53,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	file := f.StringP("file", "f", "", "Dockerfile path, or - for stdin (default CONTEXT/Dockerfile)")
 	buildArgs := f.StringArray("build-arg", nil, "Build argument NAME[=VALUE] (repeatable)")
 	target := f.String("target", "", "Build up to the named Dockerfile stage")
-	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default linux/arm64")
+	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default the host's, "+hostPlatform().String())
 	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
 	builder := f.String("builder", "roomette", "BuildKit worker in the Roomette guest")
 	var size sizeFlags
@@ -136,7 +136,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		}
 	}
 	if len(wanted) == 0 {
-		wanted = []string{"linux/arm64"}
+		wanted = []string{hostPlatform().String()}
 	}
 	dockerfileDir := "/run/timmy-context"
 	if *file != "" {

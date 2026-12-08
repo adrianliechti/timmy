@@ -181,7 +181,7 @@ func TestComposeProject(t *testing.T) {
 		site = filepath.Join(resolved, "site")
 	}
 	want := runOptions{
-		image: "registry.example.test/web:v2", pull: "never", platform: v1.Platform{OS: "linux", Architecture: "arm64"},
+		image: "registry.example.test/web:v2", pull: "never", platform: hostPlatform(),
 		workdir: "/srv", user: "1000:1000", hostname: "front", stopSignal: "SIGQUIT", init: true, readOnly: true,
 		entrypoint: []string{"/bin/server", "--verbose"}, command: []string{"serve", "--port", "80"},
 		env: []string{"FROM_FILE=file", "FROM_HOST=host", "MODE=production"},

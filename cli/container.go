@@ -83,6 +83,9 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
+	if variant, other := otherVariant(img, o.platform); other {
+		fmt.Fprintf(cmd.Stderr, "%s has no %s variant, running %s\n", familiarImage(o.image), o.platform.String(), variant.String())
+	}
 	tmp, err := os.MkdirTemp(state, ".run-")
 	if err != nil {
 		return err

@@ -95,7 +95,8 @@ func TestDeleteImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	pull := func() {
-		must("image", "pull", appTag)
+		must("image", "pull", "--arch", "arm64", appTag)
+		// It has arm64's alone, which is pulled for an amd64 host too.
 		must("image", "pull", otherTag)
 		must("image", "tag", appTag, "registry.example.test/app:v2")
 		must("image", "tag", appTag, "elsewhere/app")
@@ -233,23 +234,25 @@ func TestPlatformOptions(t *testing.T) {
 		}
 		return pushed
 	}
+	// By default the host's platform.
 	out, stderr, err := run("image", "pull", source)
-	if err != nil || out != "" || stderr != "Pulling "+source+" for linux/arm64\n" {
+	if err != nil || out != "" || stderr != "Pulling "+source+" for "+hostPlatform().String()+"\n" {
 		t.Fatalf("pull: %q, %q, %v", out, stderr, err)
 	}
 	must("image", "tag", source, copy)
 	// The other platform has to be here to be pushed.
-	for _, args := range [][]string{{"image", "push", "--arch", "amd64", copy}, {"image", "pull", "--platform", "linux/s390x", source}, {"image", "pull", "-a", "riscv64", source}} {
+	other := otherPlatform(hostPlatform())
+	for _, args := range [][]string{{"image", "push", "--arch", other.Architecture, copy}, {"image", "pull", "--platform", "linux/s390x", source}, {"image", "pull", "-a", "riscv64", source}} {
 		if _, _, err := run(args...); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
-	amd64 := mustDigest(t, testImage(t, "amd64")).String()
-	must("image", "pull", "-a", "amd64", source)
-	if got := must("image", "push", "--platform", "linux/amd64", copy); got != "registry.example.test/copy@"+amd64+"\n" {
+	digest := mustDigest(t, testImage(t, other.Architecture)).String()
+	must("image", "pull", "-a", other.Architecture, source)
+	if got := must("image", "push", "--platform", other.String(), copy); got != "registry.example.test/copy@"+digest+"\n" {
 		t.Fatalf("push one platform: %q", got)
 	}
-	if pushed := remoteImage(); !pushed.MediaType.IsImage() || pushed.Digest.String() != amd64 {
+	if pushed := remoteImage(); !pushed.MediaType.IsImage() || pushed.Digest.String() != digest {
 		t.Fatalf("pushed platform: %v", pushed.Descriptor)
 	}
 	must("image", "push", copy)
@@ -262,7 +265,7 @@ func TestPlatformOptions(t *testing.T) {
 		t.Fatalf("platforms of an image: %+v, %v", listed, err)
 	}
 
-	for args, want := range map[string]string{"-a amd64 app": "amd64", "--arch arm64 app": "arm64", "--platform linux/amd64 -a arm64 app": "amd64", "--cwd /srv app": "arm64"} {
+	for args, want := range map[string]string{"-a amd64 app": "amd64", "--arch arm64 app": "arm64", "--platform linux/amd64 -a arm64 app": "amd64", "--cwd /srv app": hostPlatform().Architecture} {
 		o, err := parseRun(strings.Fields(args), io.Discard, "test")
 		if err != nil || o.platform.Architecture != want || (strings.Contains(args, "cwd") && o.workdir != "/srv") {
 			t.Errorf("run %s: %+v, %v", args, o, err)

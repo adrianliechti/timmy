@@ -100,8 +100,13 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		if err != nil {
 			return err
 		}
-		if _, err := cmd.ensureImage(ctx, state, project, s.config, o); err != nil {
+		img, err := cmd.ensureImage(ctx, state, project, s.config, o)
+		if err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
+		}
+		if variant, other := otherVariant(img, platform); other {
+			fmt.Fprintf(cmd.Stderr, "Service %s: %s has no %s variant, running %s\n", name, familiarImage(image), platform.String(), variant.String())
+			platform = variant
 		}
 		var warnings []string
 		if s.options, warnings, err = serviceOptions(project, s.config, image, platform); err != nil {
@@ -181,7 +186,7 @@ func (cmd Command) ensureImage(ctx context.Context, state string, project *types
 		pulls.Stderr = io.Discard
 	}
 	local := func(pull string) (v1.Image, error) {
-		return pulls.resolveRunImage(ctx, state, runOptions{image: image, pull: pull, platform: platform})
+		return pulls.resolveRunImage(ctx, state, runOptions{image: image, pull: pull, platform: platform, eitherPlatform: eitherPlatform(s)})
 	}
 	if s.Build == nil {
 		if policy == types.PullPolicyBuild {

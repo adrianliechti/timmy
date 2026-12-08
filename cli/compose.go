@@ -136,19 +136,25 @@ func (s composeSource) load(ctx context.Context, services []string, dependencies
 }
 
 // serviceImage returns the name that the image of a service has in the store
-// and the platform that the service runs. Like Docker Compose, it names what
-// it builds for a service without an image after the project and the service.
+// and the platform that the service runs, by default the host's. Like Docker
+// Compose, it names what it builds for a service without an image after the
+// project and the service.
 func serviceImage(project *types.Project, s types.ServiceConfig) (string, v1.Platform, error) {
 	image, err := localReference(cmp.Or(s.Image, project.Name+"-"+s.Name))
 	if err != nil {
 		return "", v1.Platform{}, fmt.Errorf("service %s: %w", s.Name, err)
 	}
-	platform, err := imagePlatform(cmp.Or(s.Platform, "linux/arm64"))
+	platform, err := imagePlatform(cmp.Or(s.Platform, hostPlatform().String()))
 	if err != nil {
 		return "", v1.Platform{}, fmt.Errorf("service %s: %w", s.Name, err)
 	}
 	return image, platform, nil
 }
+
+// eitherPlatform reports whether a service runs the image's variant for the
+// other platform where the image has none for the host's: whether it names
+// no platform and is not built, which is for the host's.
+func eitherPlatform(s types.ServiceConfig) bool { return s.Platform == "" && s.Build == nil }
 
 type composeBuildOptions struct {
 	noCache, pull bool
@@ -306,13 +312,21 @@ func (cmd Command) composePull(ctx context.Context, source composeSource, args [
 			continue
 		}
 		pulled[key] = true
-		if _, err := progress.pullImage(ctx, state, image, platform); err != nil {
+		platforms := []v1.Platform{platform}
+		if eitherPlatform(s) {
+			platforms = append(platforms, otherPlatform(platform))
+		}
+		img, err := progress.pullImage(ctx, state, image, platforms...)
+		if err != nil {
 			// The image of a service that can be built need not be published.
 			if ctx.Err() == nil && (*failures || s.Build != nil) {
 				fmt.Fprintf(cmd.Stderr, "Service %s: %v\n", name, err)
 				continue
 			}
 			return fmt.Errorf("service %s: %w", name, err)
+		}
+		if variant, other := otherVariant(img, platform); other {
+			fmt.Fprintf(progress.Stderr, "Service %s: %s has no %s variant, pulled %s\n", name, familiarImage(image), platform.String(), variant.String())
 		}
 	}
 	return nil
