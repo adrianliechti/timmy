@@ -573,8 +573,10 @@ func (c *daemonContainer) connectLocked(run *containerRun, o *runOptions) error 
 // by priority and then by name. A guest has one network.
 func (c *daemonContainer) primaryNetworkLocked() (*daemonNetwork, *network.EndpointSettings, error) {
 	names := slices.Collect(maps.Keys(c.rec.Networks))
+	// Docker's default network comes after those that a container was
+	// given besides.
 	slices.SortFunc(names, func(a, b string) int {
-		return cmp.Or(cmp.Compare(c.rec.Networks[b].GwPriority, c.rec.Networks[a].GwPriority), strings.Compare(a, b))
+		return cmp.Or(cmp.Compare(c.rec.Networks[b].GwPriority, c.rec.Networks[a].GwPriority), cmpBool(a == "bridge", b == "bridge"), strings.Compare(a, b))
 	})
 	mode := string(c.rec.HostConfig.NetworkMode)
 	if mode != "" && mode != "default" && mode != "bridge" {
@@ -599,6 +601,17 @@ func (c *daemonContainer) primaryNetworkLocked() (*daemonNetwork, *network.Endpo
 		c.d.logf("container %s is on network %s only, not on %s: a guest has one network", c.rec.Name, names[0], strings.Join(names[1:], ", "))
 	}
 	return n, endpoint, nil
+}
+
+// cmpBool orders false before true.
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
 }
 
 // publishPorts publishes the ports that a container binds, or with

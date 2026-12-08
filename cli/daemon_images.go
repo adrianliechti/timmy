@@ -445,7 +445,7 @@ func (d *daemon) pullRequest(w http.ResponseWriter, r *http.Request) error {
 	if tagged, ok := ref.(reference.Tagged); ok {
 		id = tagged.Tag()
 	}
-	p.status(id, "Pulling from %s", reference.FamiliarName(ref))
+	p.status(id, "Pulling from %s", reference.Path(ref))
 	img, err := cmd.pullImage(r.Context(), d.state, ref.String(), platforms...)
 	if err != nil {
 		p.fail(registryError(familiar, err))
