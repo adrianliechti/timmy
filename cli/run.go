@@ -30,6 +30,8 @@ type runOptions struct {
 	pull, workdir, user string
 	entrypoint          []string // Replaces the image's entrypoint and command unless nil.
 	platform            v1.Platform
+	eitherPlatform      bool      // The image's other platform will do where it has none for platform, the host's.
+	size                guestSize // The guest's CPUs and memory, where not the default.
 	command             []string
 	env                 []string
 	ports               []publishedPort
@@ -97,12 +99,14 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f.SetOutput(help)
 	f.SetInterspersed(false)
 	var platform platformFlags
-	platform.add(f, "Platform of the image, default linux/arm64")
+	platform.add(f, "Platform of the image, default the host's, "+hostPlatform().String())
 	entrypoint := f.String("entrypoint", "", "Override the image entrypoint")
 	f.StringVarP(&o.workdir, "workdir", "w", "", "Working directory inside the container (also --cwd)")
 	f.StringVar(&o.workdir, "cwd", "", "Working directory inside the container")
 	f.StringVarP(&o.user, "user", "u", "", "Container user or UID, optionally followed by :GROUP or :GID")
 	f.StringVar(&o.pull, "pull", "missing", "Pull policy (always, missing or never)")
+	var size sizeFlags
+	size.add(f, "CPUs of the container's guest, up to 16 (default 1)", "Memory of the container's guest, such as 512m or 8g (default 2g)")
 	env := f.StringArrayP("env", "e", nil, "Set NAME=VALUE or inherit NAME from the host (repeatable)")
 	envFiles := f.StringArray("env-file", nil, "Read environment variables from a file (repeatable)")
 	ports := f.StringArrayP("publish", "p", nil, "Publish [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable)")
@@ -157,11 +161,14 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	if err != nil {
 		return o, err
 	}
-	chosen, err := platform.get("linux/arm64")
+	chosen, err := platform.get(hostPlatform().String())
 	if err != nil {
 		return o, err
 	}
-	o.platform = *chosen
+	o.platform, o.eitherPlatform = *chosen, !platform.chosen()
+	if o.size, err = size.get(); err != nil {
+		return o, err
+	}
 	for _, s := range *ports {
 		p, err := parsePort(s)
 		if err != nil {

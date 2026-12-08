@@ -18,7 +18,7 @@ timmy build --tag myapp:dev
 timmy run --rm myapp:dev
 ```
 
-Builds, runs, and pulls default to `linux/arm64`. Use `--arch amd64` or `--platform linux/amd64` for AMD64. Containers run in the foreground and are removed on exit.
+Builds, runs, and pulls default to the platform of the host's processor, `linux/arm64` or `linux/amd64`: Roomette runs most of the code of its images as it is, and rewrites every instruction of the other's. A run or a pull of an image that has no variant for the host's platform takes the other's, which runs as well, and says so. Use `--arch amd64` or `--platform linux/amd64` to choose one. Containers run in the foreground and are removed on exit.
 
 A container shares the host's `localhost`, as one with the host's network does in Docker, for TCP and UDP, over `127.0.0.1` and `::1`. It reaches a server on port 4242 of the host at `http://localhost:4242`, and what it listens on is on the host's `localhost` at the same port, within about a second, also where it listens on its own loopback only. A port belongs to the side that listens on it: where both do, each side reaches its own, and a port that neither has is refused. For UDP the host has the ports that a program chose itself (below 32768).
 
@@ -38,6 +38,19 @@ Behind a company's proxy, builds and containers use the host's proxy servers: th
 timmy run --rm --read-only --tmpfs /tmp --mount type=bind,source=.,target=/src,readonly alpine ls /src
 timmy run --rm --init --add-host api:host-gateway myapp:dev
 ```
+
+## CPUs and memory
+
+Every container and every build has a guest of its own. A container's has 1 CPU and 2 GiB of memory, and a build's half of the host's CPUs, at least 2 and at most 16, and 4 GiB. `--cpus` and `--memory` of `run` and `build` give it others: 1 to 16 CPUs, where a fraction counts as a whole CPU, and 64 MiB to 128 GiB.
+
+```sh
+timmy run --rm --cpus 4 --memory 8g myapp:dev
+timmy build --cpus 8 --memory 8g --tag myapp:dev
+```
+
+Each CPU of a guest is a thread of the host, which sleeps while the guest has nothing for it to do, but CPUs are not free. A guest starts later with each: on a mostly idle 4-core x86-64 Linux host, `timmy run --rm alpine true` took 0.40 s with one CPU, 0.47 s with two and 0.48 s with four. Each CPU translates the code that it runs for itself, and a guest with more CPUs than the host has free waits for them: on that host, busy with other work, `go build -a std` in a container took 480 s with one CPU, 474 s with two and 634 s with four, and with four twice as much of the host's CPU time as with one. A container has one, and `--cpus` gives more to a server whose workers, or a program whose children, should run side by side. A build, of which BuildKit runs as many steps at once as it has CPUs, has half of the host's.
+
+A guest takes the host's memory only for the pages that it uses, and with up to 4 GiB it starts as fast as with less; with 8 GiB, `alpine true` took 0.07 s longer. On Windows, though, all of a guest's memory counts against what the system can commit from the moment the guest starts, used or not: a Compose project of ten services commits 20 GiB. Give such services less with `mem_limit`. On an ARM64 host the x86-64 code of a guest with several CPUs runs on all of them at once, in x86-64's order of memory accesses, which makes the translated code about 30 % larger than with one CPU.
 
 ## Images
 
@@ -151,8 +164,11 @@ What differs from Docker Compose:
 - There is no detached mode, and no command to list, stop or enter the services of a running project.
 - A project has one network. `networks` and their options are not read, but for the aliases that a service has there, which are names of the service.
 - Health checks do not run. A service that waits for another to be healthy starts as soon as that one has started.
-- Each service runs once: `scale` and `deploy` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
+- Each service runs once: `scale` and `deploy.replicas` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
+- A service's guest has its CPUs and its memory, and nothing to share them out or limit them further: reservations, `pids_limit`, `cpu_shares`, `mem_reservation` and the other settings of resources are ignored.
 - A config or secret that is `external` or has a driver is an error, and the `secrets` of a build are ignored.
+
+A service's guest has the CPUs and the memory of its `cpus` and `mem_limit`, or of `deploy.resources.limits`, and otherwise those of a container of `run`. A service that names no `platform` runs the host's, and an image that has none for it the other's, as `run` does; one that is built is built for the host's. The builds of `compose run` and `compose build` have the builder of `timmy build`, whose CPUs and memory `compose build --cpus` and `--memory` set.
 
 `init`, `read_only` and `tmpfs` work as `--init`, `--read-only` and `--tmpfs` of `run` do, and so does a volume of type `tmpfs`. A volume without a source is part of the container's own file system. When the service is `read_only`, it is a copy in memory of the image's files there, which the service can change.
 

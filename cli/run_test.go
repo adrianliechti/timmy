@@ -192,6 +192,40 @@ func TestRunPullOnLocalMiss(t *testing.T) {
 	}
 }
 
+// sizeOf reads what /probe resources printed: the CPUs that the container
+// has and its kernel's memory.
+func sizeOf(out string) (cpus int, kB int64, err error) {
+	_, err = fmt.Sscanf(out, "%d CPUs %d kB", &cpus, &kB)
+	return cpus, kB, err
+}
+
+// hasSize reports whether a guest that the probe found to have cpus and
+// kB of memory is one of size. Its kernel keeps a little of the memory.
+func hasSize(cpus int, kB int64, size guestSize) bool {
+	return cpus == size.cpus && kB<<10 <= size.memory && kB<<10 > size.memory/10*9
+}
+
+// A container's guest has the CPUs and the memory that run asks for, and by
+// default those of containerSize.
+func testGuestResources(t *testing.T, tag string) {
+	for _, tc := range []struct {
+		args []string
+		want guestSize
+	}{
+		{[]string{"--cpus", "2", "--memory", "1g"}, guestSize{cpus: 2, memory: 1 << 30}},
+		{[]string{"--cpus", "0.5", "--memory", "300m"}, guestSize{cpus: 1, memory: 300 << 20}},
+		{nil, containerSize},
+	} {
+		var stdout, stderr bytes.Buffer
+		args := append(append([]string{"run"}, tc.args...), tag, "/probe", "resources")
+		err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), args)
+		cpus, kB, e := sizeOf(stdout.String())
+		if err != nil || e != nil || !hasSize(cpus, kB, tc.want) {
+			t.Fatalf("%v: %v, stdout %q, stderr %q", tc.args, err, &stdout, &stderr)
+		}
+	}
+}
+
 func testGuestRun(t *testing.T, tag string) {
 	dir := t.TempDir()
 	input := filepath.Join(t.TempDir(), "input")

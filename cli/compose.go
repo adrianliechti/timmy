@@ -136,23 +136,30 @@ func (s composeSource) load(ctx context.Context, services []string, dependencies
 }
 
 // serviceImage returns the name that the image of a service has in the store
-// and the platform that the service runs. Like Docker Compose, it names what
-// it builds for a service without an image after the project and the service.
+// and the platform that the service runs, by default the host's. Like Docker
+// Compose, it names what it builds for a service without an image after the
+// project and the service.
 func serviceImage(project *types.Project, s types.ServiceConfig) (string, v1.Platform, error) {
 	image, err := localReference(cmp.Or(s.Image, project.Name+"-"+s.Name))
 	if err != nil {
 		return "", v1.Platform{}, fmt.Errorf("service %s: %w", s.Name, err)
 	}
-	platform, err := imagePlatform(cmp.Or(s.Platform, "linux/arm64"))
+	platform, err := imagePlatform(cmp.Or(s.Platform, hostPlatform().String()))
 	if err != nil {
 		return "", v1.Platform{}, fmt.Errorf("service %s: %w", s.Name, err)
 	}
 	return image, platform, nil
 }
 
+// eitherPlatform reports whether a service runs the image's variant for the
+// other platform where the image has none for the host's: whether it names
+// no platform and is not built, which is for the host's.
+func eitherPlatform(s types.ServiceConfig) bool { return s.Platform == "" && s.Build == nil }
+
 type composeBuildOptions struct {
 	noCache, pull bool
-	args          []string // NAME=VALUE, set after those of the Compose file.
+	args          []string  // NAME=VALUE, set after those of the Compose file.
+	size          sizeFlags // Of the builder's guest.
 }
 
 // buildService builds the image of a service from its build section, with the
@@ -207,6 +214,12 @@ func (cmd Command) buildService(ctx context.Context, project *types.Project, s t
 	if build.Pull || o.pull {
 		args = append(args, "--pull")
 	}
+	if o.size.cpus != "" {
+		args = append(args, "--cpus", o.size.cpus)
+	}
+	if o.size.memory != "" {
+		args = append(args, "--memory", o.size.memory)
+	}
 	platforms := []string(build.Platforms)
 	if len(platforms) == 0 {
 		platforms = []string{platform.String()}
@@ -237,9 +250,13 @@ func (cmd Command) composeBuild(ctx context.Context, source composeSource, args 
 	f.BoolVar(&o.noCache, "no-cache", false, "Build without cached layers")
 	f.BoolVar(&o.pull, "pull", false, "Resolve base images from the registry")
 	f.StringArrayVar(&o.args, "build-arg", nil, "Build argument NAME=VALUE for all services (repeatable)")
+	o.size.add(f, "CPUs of the builder's guest, up to 16 (default half of the host's)", "Memory of the builder's guest, such as 8g (default 4g)")
 	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	if _, err := o.size.get(); err != nil {
 		return err
 	}
 	project, err := source.load(ctx, f.Args(), false)
@@ -295,13 +312,21 @@ func (cmd Command) composePull(ctx context.Context, source composeSource, args [
 			continue
 		}
 		pulled[key] = true
-		if _, err := progress.pullImage(ctx, state, image, platform); err != nil {
+		platforms := []v1.Platform{platform}
+		if eitherPlatform(s) {
+			platforms = append(platforms, otherPlatform(platform))
+		}
+		img, err := progress.pullImage(ctx, state, image, platforms...)
+		if err != nil {
 			// The image of a service that can be built need not be published.
 			if ctx.Err() == nil && (*failures || s.Build != nil) {
 				fmt.Fprintf(cmd.Stderr, "Service %s: %v\n", name, err)
 				continue
 			}
 			return fmt.Errorf("service %s: %w", name, err)
+		}
+		if variant, other := otherVariant(img, platform); other {
+			fmt.Fprintf(progress.Stderr, "Service %s: %s has no %s variant, pulled %s\n", name, familiarImage(image), platform.String(), variant.String())
 		}
 	}
 	return nil

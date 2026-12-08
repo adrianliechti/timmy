@@ -246,7 +246,7 @@ func TestImageInspect(t *testing.T) {
 	if err := (Command{Stdout: io.Discard, Stderr: io.Discard}).pushTags(t.Context(), index, mustDigest(t, index), []string{tag}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := run("image", "pull", tag); err != nil {
+	if _, _, err := run("image", "pull", "--arch", "arm64", tag); err != nil {
 		t.Fatal(err)
 	}
 	layerSize, err := layer.Size()

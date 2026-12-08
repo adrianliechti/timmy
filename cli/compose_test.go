@@ -181,7 +181,7 @@ func TestComposeProject(t *testing.T) {
 		site = filepath.Join(resolved, "site")
 	}
 	want := runOptions{
-		image: "registry.example.test/web:v2", pull: "never", platform: v1.Platform{OS: "linux", Architecture: "arm64"},
+		image: "registry.example.test/web:v2", pull: "never", platform: hostPlatform(),
 		workdir: "/srv", user: "1000:1000", hostname: "front", stopSignal: "SIGQUIT", init: true, readOnly: true,
 		entrypoint: []string{"/bin/server", "--verbose"}, command: []string{"serve", "--port", "80"},
 		env: []string{"FROM_FILE=file", "FROM_HOST=host", "MODE=production"},
@@ -335,6 +335,81 @@ secrets:
 		}
 		if _, _, err := serviceOptions(project, project.Services["bad"], "alpine", v1.Platform{}); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 			t.Errorf("%s: %v, want %s", tc.service, err, tc.want)
+		}
+	}
+}
+
+// A service's guest has the CPUs and the memory of its limits. What else a
+// Compose file says of its resources is ignored, with a warning.
+func TestServiceResources(t *testing.T) {
+	composeProject(t, map[string]string{"compose.yaml": `
+services:
+  limited:
+    image: alpine
+    cpus: 1.5
+    mem_limit: 1g
+  deployed:
+    image: alpine
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 100M
+          pids: 64
+        reservations:
+          memory: 64M
+  both:
+    image: alpine
+    cpus: 3
+    mem_limit: 512m
+    deploy:
+      resources:
+        limits:
+          cpus: "3"
+          memory: 512m
+  plain:
+    image: alpine
+    pids_limit: 100
+    cpu_shares: 512
+    mem_reservation: 1g
+    shm_size: 64m
+`})
+	project, err := composeSource{}.load(t.Context(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]struct {
+		size    guestSize
+		ignored string
+	}{
+		"limited":  {guestSize{cpus: 2, memory: 1 << 30}, ""},
+		"deployed": {guestSize{cpus: 1, memory: 100 << 20}, "deploy.resources.limits.pids, deploy.resources.reservations"},
+		"both":     {guestSize{cpus: 3, memory: 512 << 20}, ""},
+		"plain":    {guestSize{}, "cpu_shares, mem_reservation, pids_limit"},
+	} {
+		s := project.Services[name]
+		o, _, err := serviceOptions(project, s, "alpine", hostPlatform())
+		if err != nil || o.size != want.size {
+			t.Errorf("%s: %+v, %v", name, o.size, err)
+		}
+		if ignored := unsupported(unsupportedResources(s)); ignored != want.ignored {
+			t.Errorf("%s ignores %q, want %q", name, ignored, want.ignored)
+		}
+	}
+	if scale := project.Services["deployed"]; scale.GetScale() != 2 {
+		t.Errorf("replicas: %d", scale.GetScale())
+	}
+	for _, bad := range []string{"cpus: 17", "mem_limit: 32m", "deploy: {resources: {limits: {memory: 200g}}}", "deploy: {resources: {limits: {cpus: '32'}}}"} {
+		composeProject(t, map[string]string{"compose.yaml": "services:\n  bad:\n    image: alpine\n    " + bad + "\n"})
+		project, err := composeSource{}.load(t.Context(), nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := serviceOptions(project, project.Services["bad"], "alpine", hostPlatform()); err == nil {
+			t.Errorf("accepted %s", bad)
+		} else if !strings.Contains(err.Error(), "a guest has") {
+			t.Errorf("%s: %v", bad, err)
 		}
 	}
 }
@@ -694,6 +769,11 @@ services:
         gid: "1000"
         mode: 0440
     secrets: [key, pem]
+  sized:
+    image: ` + tag + `
+    cpus: 3
+    mem_limit: 512m
+    command: ["/probe", "resources"]
   client:
     image: ` + tag + `
     depends_on:
@@ -702,6 +782,8 @@ services:
       other:
         condition: service_started
       files:
+        condition: service_completed_successfully
+      sized:
         condition: service_completed_successfully
     command: ["/probe", "call", "server:8042", "other:8042", "udp/server:8043", "udp/other:8043"]
 configs:
@@ -745,5 +827,10 @@ files  | /run/secrets/pem 0644 0:0 "from a file\n"
 	}
 	if files.String() != want {
 		t.Fatalf("configs and secrets: stdout %q, stderr %q", &stdout, &stderr)
+	}
+	// A service has the CPUs and the memory of its limits.
+	_, sized, _ := strings.Cut(stdout.String(), "sized  | ")
+	if cpus, kB, err := sizeOf(sized); err != nil || !hasSize(cpus, kB, guestSize{cpus: 3, memory: 512 << 20}) {
+		t.Fatalf("resources of a service: stdout %q, stderr %q", &stdout, &stderr)
 	}
 }

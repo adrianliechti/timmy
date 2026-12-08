@@ -150,6 +150,7 @@ func TestGuestBuildAndPush(t *testing.T) {
 ARG TARGETARCH
 COPY --chmod=0755 probe-${TARGETARCH} /probe
 RUN --mount=type=cache,target=/cache ["/probe"]
+RUN ["/probe", "resources", "/resources"]
 `
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0600); err != nil {
 		t.Fatal(err)
@@ -195,24 +196,33 @@ RUN --mount=type=cache,target=/cache ["/probe"]
 		}
 		files := mutate.Extract(image)
 		r := tar.NewReader(files)
-		for {
+		found := map[string]string{}
+		for len(found) < 2 {
 			entry, err := r.Next()
 			if err != nil {
 				files.Close()
-				t.Fatalf("looking for /verified in %s: %v", cfg.Architecture, err)
+				t.Fatalf("looking for /verified and /resources in %s: %v", cfg.Architecture, err)
 			}
-			if strings.TrimPrefix(entry.Name, "./") == "verified" {
+			if name := strings.TrimPrefix(entry.Name, "./"); name == "verified" || name == "resources" {
 				value, err := io.ReadAll(r)
-				files.Close()
-				if err != nil || string(value) != cfg.Architecture {
-					t.Fatalf("expected %s execution, got %q (%v)", cfg.Architecture, value, err)
+				if err != nil {
+					t.Fatal(err)
 				}
-				break
+				found[name] = string(value)
 			}
+		}
+		files.Close()
+		if found["verified"] != cfg.Architecture {
+			t.Fatalf("expected %s execution, got %q", cfg.Architecture, found["verified"])
+		}
+		// The builder has buildSize by default.
+		if cpus, kB, err := sizeOf(found["resources"]); err != nil || !hasSize(cpus, kB, buildSize()) {
+			t.Fatalf("builder of %s: %q (%v)", cfg.Architecture, found["resources"], err)
 		}
 		platforms = append(platforms, cfg.Architecture)
 	}
 	t.Run("run", func(t *testing.T) { testGuestRun(t, tag) })
+	t.Run("resources", func(t *testing.T) { testGuestResources(t, tag) })
 	t.Run("stdio", func(t *testing.T) { testGuestStdio(t, tag) })
 	t.Run("publish-ports", func(t *testing.T) { testGuestPublish(t, tag) })
 	t.Run("localhost", func(t *testing.T) { testGuestLocalhost(t, tag) })

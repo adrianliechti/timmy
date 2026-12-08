@@ -83,6 +83,9 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
+	if variant, other := otherVariant(img, o.platform); other {
+		fmt.Fprintf(cmd.Stderr, "%s has no %s variant, running %s\n", familiarImage(o.image), o.platform.String(), variant.String())
+	}
 	tmp, err := os.MkdirTemp(state, ".run-")
 	if err != nil {
 		return err
@@ -175,8 +178,9 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer log.Close()
+	size := o.size.or(containerSize)
 	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Loopback: o.loopback, Sockets: sockets,
-		Shares: services.mounts, InitFiles: files})
+		Shares: services.mounts, InitFiles: files, CPUs: size.cpus, Memory: size.memory})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
 	}
