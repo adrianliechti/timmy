@@ -217,6 +217,7 @@ RUN --mount=type=cache,target=/cache ["/probe"]
 	t.Run("publish-ports", func(t *testing.T) { testGuestPublish(t, tag) })
 	t.Run("localhost", func(t *testing.T) { testGuestLocalhost(t, tag) })
 	t.Run("compose", func(t *testing.T) { testGuestCompose(t, tag) })
+	t.Run("daemon", func(t *testing.T) { testGuestDaemon(t, tag) })
 	slices.Sort(platforms)
 	if !slices.Equal(platforms, []string{"amd64", "arm64"}) {
 		t.Fatalf("wrong platforms: %v", platforms)
