@@ -138,7 +138,7 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		maps.Copy(ignoring, map[string]bool{
 			"cap_add": len(s.config.CapAdd) > 0, "devices": len(s.config.Devices) > 0,
 			"network_mode": !slices.Contains([]string{"", "bridge", "host"}, s.config.NetworkMode), "privileged": s.config.Privileged,
-			"scale": s.config.Scale != nil && *s.config.Scale > 1,
+			"scale": s.config.GetScale() > 1,
 		})
 		if ignored := unsupported(ignoring); ignored != "" {
 			fmt.Fprintf(cmd.Stderr, "Service %s: ignoring %s\n", name, ignored)
