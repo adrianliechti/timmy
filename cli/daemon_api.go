@@ -220,20 +220,36 @@ func hijack(w http.ResponseWriter, r *http.Request, tty bool) (net.Conn, *bufio.
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := answerHijack(rw.Writer, r, tty); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	return conn, rw.Reader, nil
+}
+
+// answerHijack answers a request whose connection was taken.
+func answerHijack(w *bufio.Writer, r *http.Request, tty bool) error {
 	contentType := multiplexedStream
 	if tty {
 		contentType = rawStream
 	}
 	if r.Header.Get("Upgrade") != "" {
-		fmt.Fprintf(rw, "HTTP/1.1 101 UPGRADED\r\nContent-Type: %s\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n", contentType)
+		fmt.Fprintf(w, "HTTP/1.1 101 UPGRADED\r\nContent-Type: %s\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n", contentType)
 	} else {
-		fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n\r\n", contentType)
+		fmt.Fprintf(w, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n\r\n", contentType)
 	}
-	if err := rw.Flush(); err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-	return conn, rw.Reader, nil
+	return w.Flush()
+}
+
+// gate holds writes back until it opens.
+type gate struct {
+	open chan struct{}
+	w    io.Writer
+}
+
+func (g *gate) Write(p []byte) (int, error) {
+	<-g.open
+	return g.w.Write(p)
 }
 
 // closeWrite ends what goes to the client of a hijacked connection, while it

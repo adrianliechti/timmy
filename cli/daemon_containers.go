@@ -986,6 +986,14 @@ func (c *daemonContainer) kill(signal string) error {
 // its record, its disk and its log.
 func (d *daemon) removeContainer(c *daemonContainer, force bool) error {
 	c.mu.Lock()
+	for !force && c.supervised && c.run == nil && c.rec.State.Status == container.StateExited && !c.gone {
+		// Its process has just exited, and whether it restarts is not
+		// decided yet.
+		changed := c.changed
+		c.mu.Unlock()
+		<-changed
+		c.mu.Lock()
+	}
 	if c.gone {
 		c.mu.Unlock()
 		return nil

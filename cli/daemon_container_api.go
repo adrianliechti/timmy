@@ -723,12 +723,13 @@ func (d *daemon) attachContainer(w http.ResponseWriter, r *http.Request) error {
 	c.mu.Lock()
 	tty, openStdin, stdinOnce := c.rec.Config.Tty, c.rec.Config.OpenStdin, c.rec.Config.StdinOnce
 	c.mu.Unlock()
-	conn, input, err := hijack(w, r, tty)
+	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	stdout, stderr := streams(conn, tty)
+	out := &gate{open: make(chan struct{}), w: conn}
+	stdout, stderr := streams(out, tty)
 	a := &attachment{done: make(chan struct{})}
 	if boolParam(r, "stdout") {
 		a.stdout = stdout
@@ -736,7 +737,21 @@ func (d *daemon) attachContainer(w http.ResponseWriter, r *http.Request) error {
 	if boolParam(r, "stderr") {
 		a.stderr = stderr
 	}
-	if boolParam(r, "logs") {
+	logs, stream := boolParam(r, "logs"), boolParam(r, "stream")
+	if stream && !logs {
+		// The client starts the container once it has the answer: the
+		// output that follows reaches it from then on, which it holds
+		// back until the answer is out.
+		c.output.attach(a)
+		defer c.output.detach(a)
+	}
+	err = answerHijack(rw.Writer, r, tty)
+	close(out.open)
+	if err != nil {
+		return nil
+	}
+	input := rw.Reader
+	if logs {
 		c.output.read(r.Context(), logOptions{tail: -1}, func(rec logRecord) error {
 			w := a.stdout
 			if rec.stream == streamStderr {
@@ -749,11 +764,13 @@ func (d *daemon) attachContainer(w http.ResponseWriter, r *http.Request) error {
 			return err
 		})
 	}
-	if !boolParam(r, "stream") {
+	if !stream {
 		return nil
 	}
-	c.output.attach(a)
-	defer c.output.detach(a)
+	if logs {
+		c.output.attach(a)
+		defer c.output.detach(a)
+	}
 	c.mu.Lock()
 	c.eventLocked(events.ActionAttach)
 	c.mu.Unlock()
@@ -899,7 +916,8 @@ func (d *daemon) containerStats(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	enc := jsonEncoder(newFlushWriter(w))
-	if !boolParam(r, "stream") || r.URL.Query().Get("stream") == "" && false {
+	// Stats stream unless the client says otherwise.
+	if r.URL.Query().Get("stream") != "" && !boolParam(r, "stream") || boolParam(r, "one-shot") {
 		return enc.Encode(stats)
 	}
 	for {
