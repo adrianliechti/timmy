@@ -256,7 +256,12 @@ func (cmd Command) buildImage(ctx context.Context, b buildOptions) error {
 		return err
 	}
 	if !locked {
-		return fmt.Errorf("another operation is using %s", state)
+		// Another build has the cache, or the builder of timmy daemon,
+		// which ends two minutes after its last build.
+		fmt.Fprintln(cmd.Stderr, "Waiting for another build of timmy to end")
+		if _, err := lock.TryLockContext(ctx, 250*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	defer lock.Close()
 	b.Result, err = os.MkdirTemp(state, ".build-")

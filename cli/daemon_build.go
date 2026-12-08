@@ -174,13 +174,15 @@ func (b *buildGuest) start() *builderRun {
 		})
 		if err == nil {
 			err = errors.New("the builder stopped")
+		} else {
+			err = fmt.Errorf("the builder stopped: %w", err)
 		}
 		once.Do(func() {
 			run.err = fmt.Errorf("BuildKit: %w", err)
 			close(run.ready)
 		})
 		if ctx.Err() == nil {
-			d.logf("the builder stopped: %v", err)
+			d.logf("%v", err)
 		}
 	}()
 	return run
