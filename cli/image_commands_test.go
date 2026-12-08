@@ -113,12 +113,14 @@ func TestDeleteImages(t *testing.T) {
 	rootfs := func(img v1.Image) string {
 		return filepath.Join(state, "rootfs", mustDigest(t, img).Hex+".tar")
 	}
+	// And its disk, with the lock it was made under.
+	disk := func(img v1.Image, suffix string) string { return strings.TrimSuffix(rootfs(img), ".tar") + suffix }
 	orphan := blob(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0", 64)})
 	writing := filepath.Join(state, "rootfs", ".timmy-writing")
 	if err := os.MkdirAll(filepath.Dir(writing), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{rootfs(app), rootfs(other), orphan, writing} {
+	for _, path := range []string{rootfs(app), rootfs(other), disk(app, ".img"), disk(app, ".lock"), disk(other, ".img"), orphan, writing} {
 		if err := os.WriteFile(path, []byte("data"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -166,9 +168,9 @@ func TestDeleteImages(t *testing.T) {
 	}
 	for path, kept := range map[string]bool{
 		blob(mustDigest(t, index)): false, blob(mustDigest(t, app)): false, blob(mustDigest(t, onlyApp)): false,
-		rootfs(app): false, orphan: false,
+		rootfs(app): false, disk(app, ".img"): false, disk(app, ".lock"): false, orphan: false,
 		blob(mustDigest(t, shared)): true, blob(mustDigest(t, onlyOther)): true, blob(mustDigest(t, other)): true,
-		rootfs(other): true, writing: true,
+		rootfs(other): true, disk(other, ".img"): true, writing: true,
 	} {
 		if exists(path) != kept {
 			t.Errorf("%s: kept %v, want %v", path, !kept, kept)
@@ -196,7 +198,7 @@ func TestDeleteImages(t *testing.T) {
 		left, _ := filepath.Glob(filepath.Join(state, "images", "blobs", "*", "*"))
 		return len(left) == 0 && must("image", "list", "-q") == ""
 	}
-	if !empty() || exists(rootfs(other)) {
+	if !empty() || exists(rootfs(other)) || exists(disk(other, ".img")) {
 		t.Fatal("the store is not empty")
 	}
 	pull()

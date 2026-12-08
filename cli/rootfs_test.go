@@ -1,13 +1,26 @@
 package cli
 
 import (
+	"archive/tar"
+	"bytes"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
 // A flattened image is written once and reused, and only the ones used last
@@ -37,17 +50,27 @@ func TestFlatRootfs(t *testing.T) {
 		t.Fatalf("the image was flattened again: %q", got)
 	}
 
-	// Older images than the ones kept go, and so does what an interrupted
-	// run left behind, but not what a run may still be writing.
+	// The files of older images than the ones kept go, and so does what an
+	// interrupted run left behind, but not what a run may still be writing.
+	// An image was used when any of its files was: its disk, here, for the
+	// first.
 	dir := filepath.Dir(path)
 	old := time.Now().Add(-48 * time.Hour)
+	file := func(i int, suffix string) string { return filepath.Join(dir, fmt.Sprintf("%064d%s", i, suffix)) }
 	for i := range rootfsCacheEntries + 3 {
-		name := filepath.Join(dir, fmt.Sprintf("%064d.tar", i))
-		if err := os.WriteFile(name, nil, 0600); err != nil {
-			t.Fatal(err)
+		for _, suffix := range []string{".tar", ".img", ".lock"} {
+			if err := os.WriteFile(file(i, suffix), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			used := old.Add(time.Duration(i) * time.Minute)
+			switch {
+			case suffix == ".lock":
+				used = old
+			case i == 0 && suffix == ".img":
+				used = old.Add(time.Hour)
+			}
+			os.Chtimes(file(i, suffix), used, used)
 		}
-		used := old.Add(time.Duration(i) * time.Minute)
-		os.Chtimes(name, used, used)
 	}
 	stale, writing := filepath.Join(dir, ".timmy-stale"), filepath.Join(dir, ".timmy-writing")
 	os.WriteFile(stale, nil, 0600)
@@ -60,14 +83,163 @@ func TestFlatRootfs(t *testing.T) {
 	if len(left) != rootfsCacheEntries {
 		t.Fatalf("%d flattened images are kept, want %d", len(left), rootfsCacheEntries)
 	}
-	for _, name := range []string{path, filepath.Join(dir, fmt.Sprintf("%064d.tar", rootfsCacheEntries+2)), writing} {
+	kept := []string{path, writing}
+	for _, suffix := range []string{".tar", ".img", ".lock"} {
+		kept = append(kept, file(0, suffix), file(rootfsCacheEntries+2, suffix))
+	}
+	for _, name := range kept {
 		if _, err := os.Stat(name); err != nil {
 			t.Errorf("removed %s", filepath.Base(name))
 		}
 	}
-	for _, name := range []string{filepath.Join(dir, fmt.Sprintf("%064d.tar", 0)), stale} {
+	for _, name := range []string{file(1, ".tar"), file(1, ".img"), file(1, ".lock"), stale} {
 		if _, err := os.Stat(name); err == nil {
 			t.Errorf("kept %s", filepath.Base(name))
 		}
+	}
+}
+
+// testLayer is a layer of the files that tar entries make.
+func testLayer(t *testing.T, entries []tarEntry) v1.Layer {
+	t.Helper()
+	var b bytes.Buffer
+	w := tar.NewWriter(&b)
+	for _, e := range entries {
+		h := e.Header
+		h.Size = int64(len(e.data))
+		if h.Mode == 0 {
+			h.Mode = 0644
+		}
+		if h.Typeflag == 0 {
+			h.Typeflag = tar.TypeReg
+		}
+		if err := w.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(e.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b.Bytes())), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return layer
+}
+
+type tarEntry struct {
+	tar.Header
+	data []byte
+}
+
+// A container's root has the image's files as they are in its layers: their
+// owners and modes, hard links, devices and FIFOs, without what a later
+// layer removed. What one container changes, no other one sees, nor the
+// next one of the image, also when two run at once.
+func TestGuestRootfs(t *testing.T) {
+	if os.Getenv("TIMMY_TEST_GUEST") != "1" {
+		t.Skip("set TIMMY_TEST_GUEST=1 to boot Roomette")
+	}
+	testRegistry(t)
+	if os.Getenv("TIMMY_HOME") == "" {
+		t.Setenv("TIMMY_HOME", t.TempDir())
+	}
+	probe := filepath.Join(t.TempDir(), "probe")
+	build := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-s -w", "-o", probe, filepath.Join("testdata", "rootfs-probe.go"))
+	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build the probe: %s (%v)", out, err)
+	}
+	program, err := os.ReadFile(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := testLayer(t, []tarEntry{
+		{tar.Header{Name: "probe", Mode: 0755}, program},
+		{tar.Header{Name: "etc/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
+		{tar.Header{Name: "etc/passwd"}, []byte("root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n")},
+		{tar.Header{Name: "etc/group"}, []byte("root:x:0:\napp:x:1000:\n")},
+		{tar.Header{Name: "owned/", Typeflag: tar.TypeDir, Mode: 0750, Uid: 1000, Gid: 1000}, nil},
+		{tar.Header{Name: "owned/file", Mode: 0640, Uid: 1000, Gid: 1000}, []byte("app's")},
+		{tar.Header{Name: "hard1"}, []byte("one file")},
+		{tar.Header{Name: "hard2", Typeflag: tar.TypeLink, Linkname: "hard1"}, nil},
+		{tar.Header{Name: "null", Typeflag: tar.TypeChar, Mode: 0666, Devmajor: 1, Devminor: 3}, nil},
+		{tar.Header{Name: "fifo", Typeflag: tar.TypeFifo, Mode: 0600}, nil},
+		{tar.Header{Name: "suid", Mode: 04755}, []byte("set-user-ID")},
+		{tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "hard1"}, nil},
+		{tar.Header{Name: "gone"}, []byte("removed by the next layer")},
+		{tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
+		{tar.Header{Name: "dir/old"}, []byte("hidden by the next layer")},
+	})
+	second := testLayer(t, []tarEntry{
+		{tar.Header{Name: ".wh.gone"}, nil},
+		{tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
+		{tar.Header{Name: "dir/.wh..wh..opq"}, nil},
+		{tar.Header{Name: "dir/new"}, []byte("new")},
+	})
+	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{Architecture: "arm64", OS: "linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img, err = mutate.AppendLayers(img, first, second); err != nil {
+		t.Fatal(err)
+	}
+	const tag = "registry.example.test/rootfs:v1"
+	if err := remote.Write(name.MustParseReference(tag), img, remote.WithAuthFromKeychain(authn.DefaultKeychain)); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), append([]string{"run", "--rm"}, args...)); err != nil {
+			t.Fatalf("run %v: %v\n%s%s", args, err, &stdout, &stderr)
+		}
+		return stdout.String()
+	}
+	list := []string{tag, "/probe", "list", "/owned", "/owned/file", "/hard1", "/hard2", "/null", "/fifo", "/suid", "/link", "/gone", "/dir/old", "/dir/new", "/new"}
+	want := []string{
+		"/owned 40750 1000:1000 links=2\n",
+		"/owned/file 100640 1000:1000 links=1 \"app's\"\n",
+		"/hard1 100644 0:0 links=2 \"one file\"\n",
+		"/hard2 100644 0:0 links=2 \"one file\"\n",
+		"/null 20666 0:0 links=1 dev=1:3\n",
+		"/fifo 10600 0:0 links=1\n",
+		"/suid 104755 0:0 links=1 \"set-user-ID\"\n",
+		"/link 120777 0:0 links=1 -> hard1\n",
+		"/gone: no such file or directory\n",
+		"/dir/old: no such file or directory\n",
+		"/dir/new 100644 0:0 links=1 \"new\"\n",
+		"/new: no such file or directory\n",
+		"hard links are one file: true\n",
+	}
+	check := func(when string) {
+		t.Helper()
+		if got := run(list...); got != strings.Join(want, "") {
+			t.Fatalf("%s, the container sees:\n%s\nnot:\n%s", when, got, strings.Join(want, ""))
+		}
+	}
+	check("at first")
+	if got := run(tag, "/probe", "change", "first"); got != "/hard1 \"changed through hard2\"\n/new \"first\"\n" {
+		t.Fatalf("a container changed its root: %s", got)
+	}
+	check("after a container changed its own")
+	// Two at once.
+	var wg sync.WaitGroup
+	for _, content := range []string{"one", "two"} {
+		wg.Go(func() {
+			var stdout, stderr bytes.Buffer
+			err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), []string{"run", "--rm", tag, "/probe", "change", content})
+			if want := "/hard1 \"changed through hard2\"\n/new \"" + content + "\"\n"; err != nil || stdout.String() != want {
+				t.Errorf("container %s: %v, %q%s", content, err, &stdout, &stderr)
+			}
+		})
+	}
+	wg.Wait()
+	check("after two containers at once")
+	if got := run("--read-only", tag, "/probe", "read-only"); !strings.Contains(got, "read-only file system") {
+		t.Fatalf("a read-only root: %s", got)
 	}
 }

@@ -102,16 +102,18 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
-	disk := filepath.Join(tmp, "data.img")
-	if err = prepareCacheDisk(disk, tmp, kernel); err != nil {
+	// The container starts from the image's disk, and writes to a delta of
+	// its own over it.
+	image, err := cmd.rootfsDisk(ctx, archive, tmp)
+	if err != nil {
 		return err
 	}
-	if err = disks.open(disk, false, 0); err != nil {
+	root, closeRoot, err := rootfsOverlay(image, filepath.Join(tmp, "rootfs.delta"))
+	if err != nil {
 		return err
 	}
-	if err = disks.open(archive, true, 0); err != nil {
-		return err
-	}
+	defer closeRoot()
+	disks = append(disks, root)
 	// Keep output configured until both guest streams have drained, even if
 	// stdin finishes first.
 	if o.tty {

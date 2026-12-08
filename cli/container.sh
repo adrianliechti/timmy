@@ -1,7 +1,9 @@
+# The data disk is an overlay of the image's disk, which has the image's
+# files in container/rootfs.
 mountpoint -q /data
-mkdir -p /data/container/rootfs /run/timmy-runtime
+[ -d /data/container/rootfs ] || { echo "The image's disk has no root file system" >&2; exit 1; }
+mkdir -p /run/timmy-runtime
 cd /data/container
-tar --numeric-owner -xf /dev/vdc -C rootfs
 cp /run/kw-lower/timmy-spec config.json
 if [ -e /proc/self/fd/7 ]; then
     # The container has its own devpts mount. Its stdin identifies the slave.

@@ -68,6 +68,8 @@ timmy image save --output myapp.tar myapp:dev
 timmy image load --input myapp.tar
 ```
 
+The first container of an image unpacks its files once, in a guest of its own, onto a disk that stays in the storage directory beside the image flattened into one archive. Containers of the image start from that disk and write to a copy-on-write layer of their own, which goes with the container, so several of one image share the disk and none sees what another changes. A later container of `python:3.13-slim` starts in about half the time that unpacking it for each run took, and the first one takes one or two seconds longer. The archives and disks of the eight images used last are kept, each about twice the size of its image unpacked.
+
 Use `timmy COMMAND --help` for the options. Set `TIMMY_HOME` to change the local storage directory from `~/.timmy`.
 
 ## Volumes

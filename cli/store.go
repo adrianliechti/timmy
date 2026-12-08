@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -52,8 +52,9 @@ func writeAtomic(path string, write func(io.Writer) error) error {
 	return os.Rename(f.Name(), path)
 }
 
-// rootfsCacheEntries is the number of flattened images that flatRootfs keeps.
-// Each takes as much space as its image does unpacked.
+// rootfsCacheEntries is the number of images whose files flatRootfs and
+// rootfsDisk keep. Each takes about twice the space of its image unpacked:
+// the flattened image and its disk.
 const rootfsCacheEntries = 8
 
 // flatRootfs returns a tar file of the image's file system with its layers
@@ -84,41 +85,56 @@ func flatRootfs(state string, img v1.Image) (string, error) {
 	return path, nil
 }
 
-// pruneRootfs removes all but the flattened images used last, among them
-// keep, and what interrupted runs left half written. A file that another run
-// still reads stays readable to it, or on Windows cannot be removed yet.
+// pruneRootfs removes the files of all but the images used last, among
+// them keep's: the flattened image, its disk and the lock that the disk is
+// made under, which are named by the image's digest. It also removes what
+// interrupted runs left half written. A file that another run still reads
+// stays readable to it, or on Windows cannot be removed yet.
 func pruneRootfs(dir, keep string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	type file struct {
-		path string
-		used time.Time
+	type image struct {
+		files []string
+		used  time.Time
 	}
-	var files []file
+	images := map[string]*image{}
+	kept, _, _ := strings.Cut(filepath.Base(keep), ".")
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		switch {
-		case strings.HasPrefix(entry.Name(), ".timmy-"):
+		if strings.HasPrefix(entry.Name(), ".timmy-") {
 			// A run that started within the hour may still be writing it.
 			if time.Since(info.ModTime()) > time.Hour {
 				os.Remove(path)
 			}
-		case strings.HasSuffix(entry.Name(), ".tar") && path != keep:
-			files = append(files, file{path, info.ModTime()})
+			continue
+		}
+		digest, _, ok := strings.Cut(entry.Name(), ".")
+		if !ok || digest == kept {
+			continue
+		}
+		if images[digest] == nil {
+			images[digest] = &image{}
+		}
+		i := images[digest]
+		i.files = append(i.files, path)
+		if info.ModTime().After(i.used) {
+			i.used = info.ModTime()
 		}
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].used.After(files[j].used) })
-	for i := rootfsCacheEntries - 1; i < len(files); i++ {
+	sorted := slices.SortedFunc(maps.Values(images), func(a, b *image) int { return b.used.Compare(a.used) })
+	for i := rootfsCacheEntries - 1; i < len(sorted); i++ {
 		// A run that used an image within the minute may not have opened its
-		// file yet. The services of a project start at the same time.
-		if time.Since(files[i].used) > time.Minute {
-			os.Remove(files[i].path)
+		// files yet. The services of a project start at the same time.
+		if time.Since(sorted[i].used) > time.Minute {
+			for _, path := range sorted[i].files {
+				os.Remove(path)
+			}
 		}
 	}
 }

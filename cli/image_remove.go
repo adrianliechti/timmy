@@ -68,7 +68,12 @@ func (cmd Command) removeImages(ctx context.Context, state string, names []strin
 		if err := writeCatalog(dir, catalog); err != nil {
 			return err
 		}
-		freed := sweep(filepath.Join(dir, "blobs"), "", keep) + sweep(filepath.Join(state, "rootfs"), ".tar", keep)
+		freed := sweep(filepath.Join(dir, "blobs"), "", keep)
+		// An image's files to run it: flattened, its disk, and the lock that
+		// the disk is made under.
+		for _, suffix := range []string{".tar", ".img", ".lock"} {
+			freed += sweep(filepath.Join(state, "rootfs"), suffix, keep)
+		}
 		for _, d := range removed {
 			fmt.Fprintln(cmd.Stdout, familiarImage(cmp.Or(d.Annotations[imageName], d.Digest.String())))
 		}
@@ -118,7 +123,7 @@ func removalTargets(entries []v1.Descriptor, raw string) ([]v1.Descriptor, error
 }
 
 // sweep removes the files below dir that are named by a digest, plus suffix,
-// which is not in keep, and returns their size. It also removes what an
+// which is not in keep, and returns the space that they took. It also removes what an
 // interrupted writer left there, since the caller holds the lock that every
 // writer of blobs takes. A file that a running container still has open stays
 // readable to it, or on Windows cannot be removed yet and goes with the next
@@ -139,8 +144,12 @@ func sweep(dir, suffix string, keep map[v1.Hash]bool) (freed int64) {
 		if keep[v1.Hash{Algorithm: algorithm, Hex: hex}] {
 			return nil
 		}
-		if info, err := entry.Info(); err == nil && os.Remove(path) == nil {
-			freed += info.Size()
+		if info, err := entry.Info(); err == nil {
+			// An image's disk is sparse: it takes less than its size.
+			used := min(info.Size(), allocated(path, info))
+			if os.Remove(path) == nil {
+				freed += used
+			}
 		}
 		return nil
 	})
