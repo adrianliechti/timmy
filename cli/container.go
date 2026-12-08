@@ -152,6 +152,11 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	files := initFiles()
 	var setup strings.Builder
+	if o.offline {
+		// A guest without a network has no servers of names either, but
+		// the container has the file, as in Docker.
+		setup.WriteString("[ -e /etc/resolv.conf ] || : >/etc/resolv.conf\n")
+	}
 	if len(o.hosts) > 0 {
 		files["timmy-hosts"] = []byte(strings.Join(o.hosts, "\n") + "\n")
 		setup.WriteString("cat /run/kw-lower/timmy-hosts >>/etc/hosts\n")
