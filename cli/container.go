@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"archive/tar"
 	"bufio"
 	"bytes"
 	"cmp"
@@ -91,30 +90,28 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	archive, err := flatRootfs(state, img)
-	if err != nil {
-		return err
-	}
-	spec, err := containerSpec(config.Config, o, archive)
-	if err != nil {
-		return err
-	}
 	var disks guestDisks
 	defer disks.close()
 	kernel, err := disks.boot()
 	if err != nil {
 		return err
 	}
-	disk := filepath.Join(tmp, "data.img")
-	if err = prepareCacheDisk(disk, tmp, kernel); err != nil {
+	// The container starts from the image's disk, and writes to a delta of
+	// its own over it.
+	image, accounts, err := cmd.rootfsDisk(ctx, state, img, tmp)
+	if err != nil {
 		return err
 	}
-	if err = disks.open(disk, false, 0); err != nil {
+	spec, err := containerSpec(config.Config, o, accounts)
+	if err != nil {
 		return err
 	}
-	if err = disks.open(archive, true, 0); err != nil {
+	root, closeRoot, err := rootfsOverlay(image, filepath.Join(tmp, "rootfs.delta"))
+	if err != nil {
 		return err
 	}
+	defer closeRoot()
+	disks = append(disks, root)
 	// Keep output configured until both guest streams have drained, even if
 	// stdin finishes first.
 	if o.tty {
@@ -158,7 +155,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	mountFiles(o.files, files, spec, &setup)
-	if err = services.mountVolumes(state, archive, o.volumes, spec, &setup); err != nil {
+	if err = services.mountVolumes(state, o.volumes, spec, &setup); err != nil {
 		return err
 	}
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
@@ -238,7 +235,7 @@ func containerEnv(image, overrides []string, tty bool) []string {
 	return result
 }
 
-func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, error) {
+func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Spec, error) {
 	cmd := c.Cmd
 	if o.entrypoint != nil {
 		c.Entrypoint = o.entrypoint
@@ -271,33 +268,10 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 	}
 	var id specs.User
 	if c.User != "" {
-		f, err := os.Open(archive)
-		if err != nil {
-			return nil, err
+		if accounts.Error != "" {
+			return nil, errors.New(accounts.Error)
 		}
-		defer f.Close()
-		account := map[string][]byte{}
-		tr := tar.NewReader(f)
-		for len(account) < 2 {
-			h, err := tr.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			name := path.Clean(h.Name)
-			if (name == "etc/passwd" || name == "etc/group") && h.Typeflag == tar.TypeReg {
-				if h.Size > 16<<20 {
-					return nil, fmt.Errorf("image %s is too large", h.Name)
-				}
-				account[name], err = io.ReadAll(tr)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(account["etc/passwd"]), bytes.NewReader(account["etc/group"]))
+		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(accounts.Passwd), bytes.NewReader(accounts.Group))
 		if err != nil {
 			return nil, fmt.Errorf("image user %q: %w", c.User, err)
 		}
@@ -414,6 +388,7 @@ type guestServices struct {
 	mounts  []roomette.Share
 	shares  []*share.Share
 	volumes []*flock.Flock // The locks of the named volumes, shared with other containers.
+	fills   []*flock.Flock // The locks of the volumes that the guest fills.
 	started func()         // Called when the guest reports the container's process.
 
 	// The status connection also carries a stop request to the guest, from
@@ -442,6 +417,9 @@ func (s *guestServices) close() {
 		share.Close()
 	}
 	for _, lock := range s.volumes {
+		lock.Close()
+	}
+	for _, lock := range s.fills {
 		lock.Close()
 	}
 }
@@ -494,7 +472,12 @@ func mountFiles(files []containerFile, init map[string][]byte, spec *specs.Spec,
 	}
 }
 
-func (services *guestServices) mountVolumes(state, archive string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
+// mountVolumes gives the container its volumes. The guest fills an empty
+// named volume with the files that the image has where it is mounted, before
+// it mounts the volume, through a stream of its own from file descriptor 8
+// on.
+func (services *guestServices) mountVolumes(state string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
+	filled := map[string]bool{}
 	for i, v := range volumes {
 		source := v.source
 		if v.named {
@@ -516,8 +499,9 @@ func (services *guestServices) mountVolumes(state, archive string, volumes []vol
 			return err
 		}
 		services.shares = append(services.shares, s)
-		if v.named && !v.nocopy {
-			if err := fillVolume(services.ctx, filepath.Join(state, "volumes"), v.source, archive, v.target, s.Own); err != nil {
+		if v.named && !v.nocopy && !filled[v.source] {
+			filled[v.source] = true
+			if err := services.fillVolume(state, v, s, setup); err != nil {
 				return fmt.Errorf("fill volume %s: %w", v.source, err)
 			}
 		}
@@ -537,6 +521,35 @@ func (services *guestServices) mountVolumes(state, archive string, volumes []vol
 	sort.SliceStable(spec.Mounts, func(i, j int) bool {
 		return strings.Count(path.Clean(spec.Mounts[i].Destination), "/") < strings.Count(path.Clean(spec.Mounts[j].Destination), "/")
 	})
+	return nil
+}
+
+// fillVolume has the guest fill the named volume v, which s shares, if it
+// is empty.
+func (services *guestServices) fillVolume(state string, v volume, s *share.Share, setup *strings.Builder) error {
+	dir := filepath.Join(state, "volumes")
+	lock, err := claimVolumeFill(services.ctx, dir, v.source)
+	if lock == nil {
+		return err
+	}
+	services.fills = append(services.fills, lock)
+	fd := 8 + len(services.fills) - 1
+	_, err = services.start(fd, func(c net.Conn) error {
+		defer lock.Close()
+		if err := receiveVolumeFill(c, filepath.Join(dir, v.source), s.Own); err != nil {
+			err = fmt.Errorf("fill volume %s: %w", v.source, err)
+			services.cancel(err)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(services.fills) == 1 {
+		setup.WriteString(volumeFillScript)
+	}
+	fmt.Fprintf(setup, "fill_volume /data/container/rootfs %s %d\nexec %d>&-\n", shQuote(v.target), fd, fd)
 	return nil
 }
 
