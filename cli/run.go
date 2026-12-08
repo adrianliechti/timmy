@@ -106,7 +106,7 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f.StringVarP(&o.user, "user", "u", "", "Container user or UID, optionally followed by :GROUP or :GID")
 	f.StringVar(&o.pull, "pull", "missing", "Pull policy (always, missing or never)")
 	var size sizeFlags
-	size.add(f, "CPUs of the container's guest, up to 16 (default 2)", "Memory of the container's guest, such as 512m or 8g (default 2g)")
+	size.add(f, "CPUs of the container's guest, up to 16 (default 1)", "Memory of the container's guest, such as 512m or 8g (default 2g)")
 	env := f.StringArrayP("env", "e", nil, "Set NAME=VALUE or inherit NAME from the host (repeatable)")
 	envFiles := f.StringArray("env-file", nil, "Read environment variables from a file (repeatable)")
 	ports := f.StringArrayP("publish", "p", nil, "Publish [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable)")

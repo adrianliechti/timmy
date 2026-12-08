@@ -213,7 +213,7 @@ func testGuestResources(t *testing.T, tag string) {
 		want guestSize
 	}{
 		{[]string{"--cpus", "2", "--memory", "1g"}, guestSize{cpus: 2, memory: 1 << 30}},
-		{[]string{"-c", "0.5", "-m", "300m"}, guestSize{cpus: 1, memory: 300 << 20}},
+		{[]string{"--cpus", "0.5", "--memory", "300m"}, guestSize{cpus: 1, memory: 300 << 20}},
 		{nil, containerSize},
 	} {
 		var stdout, stderr bytes.Buffer

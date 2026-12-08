@@ -19,11 +19,11 @@ type guestSize struct {
 }
 
 // containerSize is the guest of a container of run, or of a service of
-// compose run, that sets no other. A second CPU lets a server and its
-// workers run side by side, for some 0.05 s more of a start; a guest takes
-// the host's memory only for the pages that it uses, but on Windows all of
-// it counts against the commit limit, once for every service of a project.
-var containerSize = guestSize{cpus: 2, memory: 2 << 30}
+// compose run, that sets no other. One CPU starts the fastest, and costs
+// the host the least; a guest takes the host's memory only for the pages
+// that it uses, but on Windows all of it counts against the commit limit,
+// once for every service of a project.
+var containerSize = guestSize{cpus: 1, memory: 2 << 30}
 
 // buildSize is the builder's guest that sets no other: half of the host's
 // CPUs, and two where it has them, for BuildKit's steps and the compilers
@@ -52,8 +52,8 @@ func (s guestSize) or(defaults guestSize) guestSize {
 type sizeFlags struct{ cpus, memory string }
 
 func (s *sizeFlags) add(f *pflag.FlagSet, cpus, memory string) {
-	f.StringVarP(&s.cpus, "cpus", "c", "", cpus)
-	f.StringVarP(&s.memory, "memory", "m", "", memory)
+	f.StringVar(&s.cpus, "cpus", "", cpus)
+	f.StringVar(&s.memory, "memory", "", memory)
 }
 
 // get returns the size that the flags ask for.

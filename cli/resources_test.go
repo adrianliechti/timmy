@@ -8,13 +8,13 @@ import (
 
 func TestGuestSize(t *testing.T) {
 	for args, want := range map[string]guestSize{
-		"":                         {},
-		"--cpus 2 --memory 1g":     {cpus: 2, memory: 1 << 30},
-		"-c 1.5 -m 512m":           {cpus: 2, memory: 512 << 20},
-		"--cpus 0.01 -m 100000000": {cpus: 1, memory: 100007936},
-		"--cpus 16 -m 128g":        {cpus: 16, memory: 128 << 30},
-		"--cpus 0 -m 0":            {},
-		"-m 64MiB":                 {memory: 64 << 20},
+		"":                               {},
+		"--cpus 2 --memory 1g":           {cpus: 2, memory: 1 << 30},
+		"--cpus 1.5 --memory 512m":       {cpus: 2, memory: 512 << 20},
+		"--cpus 0.01 --memory 100000000": {cpus: 1, memory: 100007936},
+		"--cpus 16 --memory 128g":        {cpus: 16, memory: 128 << 30},
+		"--cpus 0 --memory 0":            {},
+		"--memory 64MiB":                 {memory: 64 << 20},
 	} {
 		o, err := parseRun(append(strings.Fields(args), "app"), io.Discard, "timmy")
 		if err != nil || o.size != want {
@@ -30,7 +30,7 @@ func TestGuestSize(t *testing.T) {
 			t.Errorf("a host with %d CPUs has a builder of %d, want %d", host, got, want)
 		}
 	}
-	for _, args := range []string{"--cpus 16.5", "--cpus -1", "--cpus two", "--cpus NaN", "-m 63m", "-m 129g", "-m -1g", "-m lots"} {
+	for _, args := range []string{"--cpus 16.5", "--cpus -1", "--cpus two", "--cpus NaN", "--memory 63m", "--memory 129g", "--memory -1g", "--memory lots", "-c 2", "-m 1g"} {
 		if _, err := parseRun(append(strings.Fields(args), "app"), io.Discard, "timmy"); err == nil {
 			t.Errorf("run accepted %s", args)
 		}
