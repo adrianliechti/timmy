@@ -1006,11 +1006,12 @@ func TestRewriteSolve(t *testing.T) {
 		exporters []buildExporter
 		session   string
 		export    int
+		push      []string
 		other     []int
 	}
 	rewrite := func(msg []byte) result {
 		t.Helper()
-		out, session, export, err := rewriteSolve(msg)
+		out, session, export, push, err := rewriteSolve(msg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1018,7 +1019,7 @@ func TestRewriteSolve(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := result{session: session, export: export}
+		r := result{session: session, export: export, push: push}
 		for _, f := range fields {
 			if f.num != 13 {
 				r.other = append(r.other, f.num)
@@ -1056,10 +1057,12 @@ func TestRewriteSolve(t *testing.T) {
 		!same(r.exporters, buildExporter{"local", map[string]string{"dest": "out"}}, buildExporter{"oci", map[string]string{"name": "app:v1", "tar": "true"}}) {
 		t.Fatalf("moby: %+v", r)
 	}
-	// docker build --push keeps the push, and the image comes to the store.
-	msg = protoAppendBytes(nil, 13, exporter("image", map[string]string{"name": "registry.example.test/app", "push": "true"}))
+	// docker build --push: the image comes to the store, and the daemon
+	// pushes it from there.
+	msg = protoAppendBytes(nil, 13, exporter("image", map[string]string{"name": "registry.example.test/app,registry.example.test/app:v2", "push": "true"}))
 	r = rewrite(msg)
-	if r.export != 1 || !same(r.exporters, buildExporter{"image", map[string]string{"name": "registry.example.test/app", "push": "true"}}, buildExporter{"oci", map[string]string{"name": "registry.example.test/app", "tar": "true"}}) {
+	if r.export != 0 || !slices.Equal(r.push, []string{"registry.example.test/app", "registry.example.test/app:v2"}) ||
+		!same(r.exporters, buildExporter{"oci", map[string]string{"name": "registry.example.test/app,registry.example.test/app:v2", "tar": "true"}}) {
 		t.Fatalf("push: %+v", r)
 	}
 	// An older client's exporter, in the fields that came before.
@@ -1077,7 +1080,7 @@ func TestRewriteSolve(t *testing.T) {
 	if r.export != -1 || !same(r.exporters, buildExporter{"cacheonly", map[string]string{}}) {
 		t.Fatalf("no image: %+v", r)
 	}
-	if _, _, _, err := rewriteSolve([]byte{0x0a, 0x05, 'a'}); err == nil {
+	if _, _, _, _, err := rewriteSolve([]byte{0x0a, 0x05, 'a'}); err == nil {
 		t.Fatal("a truncated message was read")
 	}
 }

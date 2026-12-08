@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,8 @@ import (
 // exporter, is exported as an OCI archive instead, which BuildKit sends
 // through the session. The daemon takes that part of the session for
 // itself and loads the archive into timmy's store before the build ends.
+// An image that the build pushes, the daemon pushes from there, as timmy
+// build does: the builder's localhost is its own, not the host's.
 
 // builderIdle is for how long the builder runs on after its last build.
 const builderIdle = 2 * time.Minute
@@ -53,7 +56,14 @@ type buildGuest struct {
 	run     *builderRun
 	users   int
 	idle    *time.Timer
-	exports map[string]map[int]int // By session: the exporters whose archives the daemon loads, counted.
+	exports map[string]map[int]*buildExport // By session: the exporters whose archives the daemon loads.
+}
+
+// A buildExport is an exporter whose archive the daemon loads, for the
+// builds that use it, with the names that it pushes then.
+type buildExport struct {
+	builds int
+	push   []string
 }
 
 // A builderRun is one run of the builder's guest.
@@ -69,7 +79,7 @@ func (d *daemon) builderGuest() *buildGuest {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.builder == nil {
-		d.builder = &buildGuest{d: d, exports: map[string]map[int]int{}}
+		d.builder = &buildGuest{d: d, exports: map[string]map[int]*buildExport{}}
 	}
 	return d.builder
 }
@@ -407,7 +417,7 @@ func (b *buildGuest) solve(w http.ResponseWriter, r *http.Request, cc *http2.Cli
 		grpcError(w, grpcUnknown, err)
 		return
 	}
-	rewritten, session, export, err := rewriteSolve(msg)
+	rewritten, session, export, push, err := rewriteSolve(msg)
 	if err != nil {
 		grpcError(w, grpcUnknown, err)
 		return
@@ -415,14 +425,20 @@ func (b *buildGuest) solve(w http.ResponseWriter, r *http.Request, cc *http2.Cli
 	if export >= 0 {
 		b.mu.Lock()
 		if b.exports[session] == nil {
-			b.exports[session] = map[int]int{}
+			b.exports[session] = map[int]*buildExport{}
 		}
-		b.exports[session][export]++
+		e := b.exports[session][export]
+		if e == nil {
+			e = &buildExport{}
+			b.exports[session][export] = e
+		}
+		e.builds++
+		e.push = append(e.push, push...)
 		b.mu.Unlock()
 		defer func() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			if b.exports[session][export]--; b.exports[session][export] == 0 {
+			if e.builds--; e.builds == 0 {
 				delete(b.exports[session], export)
 			}
 			if len(b.exports[session]) == 0 {
@@ -434,15 +450,19 @@ func (b *buildGuest) solve(w http.ResponseWriter, r *http.Request, cc *http2.Cli
 }
 
 // loads says whether an archive that BuildKit sends through a session is
-// the daemon's to load.
-func (b *buildGuest) loads(session string, exporter string) bool {
+// the daemon's to load, and which names it pushes then.
+func (b *buildGuest) loads(session string, exporter string) (bool, []string) {
 	id, err := strconv.Atoi(exporter)
 	if err != nil {
 		id = 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.exports[session][id] > 0
+	e := b.exports[session][id]
+	if e == nil {
+		return false, nil
+	}
+	return true, slices.Clone(e.push)
 }
 
 // grpcMessage is the message of a unary call's body: a flag that says that
@@ -539,9 +559,11 @@ func (d *daemon) buildSession(w http.ResponseWriter, r *http.Request) error {
 	(&http2.Server{}).ServeConn(stream, &http2.ServeConnOpts{
 		Context: ctx,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.EqualFold(r.URL.Path, "/moby.filesync.v1.FileSend/DiffCopy") && b.loads(id, r.Header.Get("buildkit-attachable-exporter-id")) {
-				d.receiveExport(w, r)
-				return
+			if strings.EqualFold(r.URL.Path, "/moby.filesync.v1.FileSend/DiffCopy") {
+				if ok, push := b.loads(id, r.Header.Get("buildkit-attachable-exporter-id")); ok {
+					d.receiveExport(w, r, push)
+					return
+				}
 			}
 			proxyGRPC(w, r, client, r.Body)
 		}),
@@ -607,8 +629,9 @@ func (sessionAddr) Network() string { return "buildkit-session" }
 func (sessionAddr) String() string  { return "buildkit-session" }
 
 // receiveExport takes an OCI archive that BuildKit sends, its messages of
-// bytes, and loads it into the store before it answers.
-func (d *daemon) receiveExport(w http.ResponseWriter, r *http.Request) {
+// bytes, and loads it into the store, and pushes the names of push, before
+// it answers.
+func (d *daemon) receiveExport(w http.ResponseWriter, r *http.Request, push []string) {
 	f, err := os.CreateTemp(d.state, ".export-*.tar")
 	if err != nil {
 		grpcError(w, grpcUnknown, err)
@@ -646,6 +669,19 @@ func (d *daemon) receiveExport(w http.ResponseWriter, r *http.Request) {
 					d.logf("built %s", familiarImage(name))
 					d.events.publish(events.ImageEventType, events.ActionTag, name, map[string]string{"name": name})
 				}
+			}
+		}
+	}
+	for _, name := range push {
+		if err != nil {
+			break
+		}
+		var ref string
+		if ref, err = localReference(name); err == nil {
+			cmd := Command{Name: d.cmd.Name, Stdout: io.Discard, Stderr: io.Discard}
+			if err = cmd.pushSaved(r.Context(), d.state, ref, nil); err == nil {
+				d.logf("pushed %s", familiarImage(ref))
+				d.events.publish(events.ImageEventType, events.ActionPush, ref, map[string]string{"name": ref})
 			}
 		}
 	}
@@ -786,14 +822,13 @@ type buildExporter struct {
 }
 
 // rewriteSolve rewrites BuildKit's SolveRequest: an exporter of type moby,
-// Docker's store, becomes oci, whose archive the session sends, and one of
-// type image that pushes stays, with oci beside it. It returns the session
-// of the build and the index of the oci exporter, or -1 where there is
-// none.
-func rewriteSolve(msg []byte) ([]byte, string, int, error) {
+// Docker's store, or image becomes oci, whose archive the session sends.
+// It returns the session of the build, the index of the oci exporter, or
+// -1 where there is none, and the names that the build pushes.
+func rewriteSolve(msg []byte) ([]byte, string, int, []string, error) {
 	fields, err := protoFields(msg)
 	if err != nil {
-		return nil, "", -1, err
+		return nil, "", -1, nil, err
 	}
 	var exporters []buildExporter
 	deprecatedAttrs := map[string]string{}
@@ -806,14 +841,14 @@ func rewriteSolve(msg []byte) ([]byte, string, int, error) {
 		case 4:
 			k, v, err := protoMapEntry(f.data)
 			if err != nil {
-				return nil, "", -1, err
+				return nil, "", -1, nil, err
 			}
 			deprecatedAttrs[k] = v
 		case 13:
 			e := buildExporter{attrs: map[string]string{}}
 			sub, err := protoFields(f.data)
 			if err != nil {
-				return nil, "", -1, err
+				return nil, "", -1, nil, err
 			}
 			for _, s := range sub {
 				switch s.num {
@@ -822,7 +857,7 @@ func rewriteSolve(msg []byte) ([]byte, string, int, error) {
 				case 2:
 					k, v, err := protoMapEntry(s.data)
 					if err != nil {
-						return nil, "", -1, err
+						return nil, "", -1, nil, err
 					}
 					e.attrs[k] = v
 				}
@@ -839,17 +874,18 @@ func rewriteSolve(msg []byte) ([]byte, string, int, error) {
 		exporters = []buildExporter{{deprecatedType, deprecatedAttrs}}
 	}
 	var out []buildExporter
-	var names []string
+	var names, push []string
 	docker := false
 	for _, e := range exporters {
 		switch e.typ {
 		case "moby", "image":
 			docker = true
-			if push, _ := strconv.ParseBool(e.attrs["push"]); push {
-				out = append(out, buildExporter{"image", e.attrs})
+			if e.attrs["name"] == "" {
+				break
 			}
-			if e.attrs["name"] != "" {
-				names = append(names, e.attrs["name"])
+			names = append(names, e.attrs["name"])
+			if p, _ := strconv.ParseBool(e.attrs["push"]); p {
+				push = append(push, strings.Split(e.attrs["name"], ",")...)
 			}
 		default:
 			out = append(out, e)
@@ -870,7 +906,7 @@ func rewriteSolve(msg []byte) ([]byte, string, int, error) {
 		m = protoAppendMap(m, 2, e.attrs)
 		kept = protoAppendBytes(kept, 13, m)
 	}
-	return kept, session, export, nil
+	return kept, session, export, push, nil
 }
 
 func (d *daemon) legacyBuild(w http.ResponseWriter, r *http.Request) error {
