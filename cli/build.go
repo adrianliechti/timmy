@@ -57,7 +57,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
 	builder := f.String("builder", "roomette", "BuildKit worker in the Roomette guest")
 	var size sizeFlags
-	size.add(f, "CPUs of the builder's guest, a whole number up to 16 (default 1)", "Memory of the builder's guest, such as 4g (default 3g)")
+	size.add(f, "CPUs of the builder's guest, up to 16 (default half of the host's)", "Memory of the builder's guest, such as 8g (default 4g)")
 	output := f.StringP("output", "o", "", "Export an OCI archive, e.g. type=oci,dest=image.tar")
 	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
 	noCache := f.Bool("no-cache", false, "Build without cached layers")

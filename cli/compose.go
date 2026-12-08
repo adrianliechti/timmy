@@ -250,7 +250,7 @@ func (cmd Command) composeBuild(ctx context.Context, source composeSource, args 
 	f.BoolVar(&o.noCache, "no-cache", false, "Build without cached layers")
 	f.BoolVar(&o.pull, "pull", false, "Resolve base images from the registry")
 	f.StringArrayVar(&o.args, "build-arg", nil, "Build argument NAME=VALUE for all services (repeatable)")
-	o.size.add(f, "CPUs of the builder's guest, a whole number up to 16 (default 1)", "Memory of the builder's guest, such as 4g (default 3g)")
+	o.size.add(f, "CPUs of the builder's guest, up to 16 (default half of the host's)", "Memory of the builder's guest, such as 8g (default 4g)")
 	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
 		return nil
 	} else if err != nil {

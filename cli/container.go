@@ -193,8 +193,9 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer log.Close()
+	size := o.size.or(containerSize)
 	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Loopback: o.loopback, Sockets: sockets,
-		Shares: services.mounts, InitFiles: files, CPUs: o.size.cpus, Memory: o.size.memory})
+		Shares: services.mounts, InitFiles: files, CPUs: size.cpus, Memory: size.memory})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
 	}

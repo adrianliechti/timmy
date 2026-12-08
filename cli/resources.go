@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 
 	"github.com/adrianliechti/roomette"
@@ -15,6 +16,36 @@ import (
 type guestSize struct {
 	cpus   int
 	memory int64 // In bytes, a multiple of 64 KiB.
+}
+
+// containerSize is the guest of a container of run, or of a service of
+// compose run, that sets no other. A second CPU lets a server and its
+// workers run side by side, for some 0.05 s more of a start; a guest takes
+// the host's memory only for the pages that it uses, but on Windows all of
+// it counts against the commit limit, once for every service of a project.
+var containerSize = guestSize{cpus: 2, memory: 2 << 30}
+
+// buildSize is the builder's guest that sets no other: half of the host's
+// CPUs, and two where it has them, for BuildKit's steps and the compilers
+// in them. A guest with more CPUs than the host has free waits for them,
+// and every CPU translates the code it runs for itself. Up to 4 GiB of
+// memory the guest starts as fast as with less.
+func buildSize() guestSize {
+	return guestSize{cpus: builderCPUs(runtime.NumCPU()), memory: 4 << 30}
+}
+
+// builderCPUs is the builder's CPUs on a host with n.
+func builderCPUs(n int) int { return min(max(n/2, min(n, 2)), roomette.MaxCPUs) }
+
+// or returns s with what it does not set taken from defaults.
+func (s guestSize) or(defaults guestSize) guestSize {
+	if s.cpus == 0 {
+		s.cpus = defaults.cpus
+	}
+	if s.memory == 0 {
+		s.memory = defaults.memory
+	}
+	return s
 }
 
 // sizeFlags are --cpus and --memory of run and build.

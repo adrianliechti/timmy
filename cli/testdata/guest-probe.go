@@ -72,6 +72,19 @@ func main() {
 		for _, address := range os.Args[2:] {
 			call(address)
 		}
+	case "resources":
+		// The CPUs that the container may run on, as nproc counts them,
+		// and the memory that its kernel has, into a file if one is named.
+		meminfo, err := os.ReadFile("/proc/meminfo")
+		check(err)
+		var memory int64
+		_, err = fmt.Sscanf(string(meminfo), "MemTotal: %d kB", &memory)
+		check(err)
+		line := fmt.Sprintln(runtime.NumCPU(), "CPUs", memory, "kB")
+		if len(os.Args) == 3 {
+			check(os.WriteFile(os.Args[2], []byte(line), 0644))
+		}
+		fmt.Print(line)
 	case "refused":
 		// Nothing is at these addresses for the container.
 		for _, address := range os.Args[2:] {

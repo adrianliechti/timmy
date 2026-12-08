@@ -356,7 +356,7 @@ func (c *daemonContainer) prepareLocked() (*containerRun, runOptions, error) {
 	// As in Docker, the container finds its host name in its environment.
 	o.env = append([]string{"HOSTNAME=" + cfg.Hostname}, cfg.Env...)
 	var err error
-	if o.size, err = containerSize(host); err != nil {
+	if o.size, err = hostConfigSize(host); err != nil {
 		return nil, o, badRequest("%v", err)
 	}
 	if o.volumes, o.tmpfs, err = containerMounts(host, c.d.volumesDir()); err != nil {
@@ -382,8 +382,9 @@ func (c *daemonContainer) prepareLocked() (*containerRun, runOptions, error) {
 	return run, o, nil
 }
 
-// containerSize is the guest's CPUs and memory for the container's limits.
-func containerSize(host *container.HostConfig) (guestSize, error) {
+// hostConfigSize is the guest's CPUs and memory for the container's limits:
+// zero for the defaults of a container.
+func hostConfigSize(host *container.HostConfig) (guestSize, error) {
 	var size guestSize
 	var err error
 	cpus := float64(host.NanoCPUs) / 1e9

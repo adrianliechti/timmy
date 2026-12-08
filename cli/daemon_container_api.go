@@ -75,7 +75,7 @@ func (d *daemon) createContainer(w http.ResponseWriter, r *http.Request) error {
 	if len(cfg.Entrypoint) == 0 && len(cfg.Cmd) == 0 {
 		return badRequest("no command specified")
 	}
-	if _, err := containerSize(host); err != nil {
+	if _, err := hostConfigSize(host); err != nil {
 		return badRequest("%v", err)
 	}
 	if _, _, err := containerMounts(host, d.volumesDir()); err != nil {
@@ -904,14 +904,14 @@ func (d *daemon) containerStats(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	c.mu.Lock()
-	size, _ := containerSize(c.rec.HostConfig)
+	size, _ := hostConfigSize(c.rec.HostConfig)
 	name, id, running := c.rec.Name, c.rec.ID, c.run != nil
 	c.mu.Unlock()
-	memory := cmp.Or(size.memory, 3<<30)
+	size = size.or(containerSize)
 	stats := container.StatsResponse{Name: "/" + name, ID: id, Read: time.Now(), OSType: "linux"}
 	if running {
-		stats.CPUStats.OnlineCPUs = uint32(max(size.cpus, 1))
-		stats.MemoryStats.Limit = uint64(memory)
+		stats.CPUStats.OnlineCPUs = uint32(size.cpus)
+		stats.MemoryStats.Limit = uint64(size.memory)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

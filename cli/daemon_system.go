@@ -279,7 +279,7 @@ func (d *daemon) updateContainer(w http.ResponseWriter, r *http.Request) error {
 	if req.Memory != 0 {
 		host.Memory = req.Memory
 	}
-	if _, err := containerSize(host); err != nil {
+	if _, err := hostConfigSize(host); err != nil {
 		return badRequest("%v", err)
 	}
 	c.saveLocked()
