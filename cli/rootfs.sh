@@ -9,5 +9,5 @@ mkdir -p /run/timmy-image
 mount -t ext4 -o noatime /dev/vdc /run/timmy-image
 kwbox growfs /dev/vdc /run/timmy-image >&2
 mkdir -p /run/timmy-image/container/rootfs
-tar --numeric-owner -xf /dev/vdd -C /run/timmy-image/container/rootfs
+tar --numeric-owner --xattrs --xattrs-include='*' -xf /dev/vdd -C /run/timmy-image/container/rootfs
 umount /run/timmy-image

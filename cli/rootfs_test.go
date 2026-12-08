@@ -136,9 +136,10 @@ type tarEntry struct {
 }
 
 // A container's root has the image's files as they are in its layers: their
-// owners and modes, hard links, devices and FIFOs, without what a later
-// layer removed. What one container changes, no other one sees, nor the
-// next one of the image, also when two run at once.
+// owners, modes, extended attributes and capabilities, hard links, devices
+// and FIFOs, without what a later layer removed. What one container changes,
+// no other one sees, nor the next one of the image, also when two run at
+// once.
 func TestGuestRootfs(t *testing.T) {
 	if os.Getenv("TIMMY_TEST_GUEST") != "1" {
 		t.Skip("set TIMMY_TEST_GUEST=1 to boot Roomette")
@@ -157,6 +158,15 @@ func TestGuestRootfs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// cap_net_raw, effective and permitted: struct vfs_cap_data, version 2.
+	capability := []byte{1, 0, 0, 2, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	attrs := func(a map[string]string) map[string]string {
+		records := map[string]string{}
+		for k, v := range a {
+			records["SCHILY.xattr."+k] = v
+		}
+		return records
+	}
 	first := testLayer(t, []tarEntry{
 		{tar.Header{Name: "probe", Mode: 0755}, program},
 		{tar.Header{Name: "etc/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
@@ -164,6 +174,7 @@ func TestGuestRootfs(t *testing.T) {
 		{tar.Header{Name: "etc/group"}, []byte("root:x:0:\napp:x:1000:\n")},
 		{tar.Header{Name: "owned/", Typeflag: tar.TypeDir, Mode: 0750, Uid: 1000, Gid: 1000}, nil},
 		{tar.Header{Name: "owned/file", Mode: 0640, Uid: 1000, Gid: 1000}, []byte("app's")},
+		{tar.Header{Name: "caps", Mode: 0755, PAXRecords: attrs(map[string]string{"security.capability": string(capability), "user.note": "kept"})}, []byte("capable")},
 		{tar.Header{Name: "hard1"}, []byte("one file")},
 		{tar.Header{Name: "hard2", Typeflag: tar.TypeLink, Linkname: "hard1"}, nil},
 		{tar.Header{Name: "null", Typeflag: tar.TypeChar, Mode: 0666, Devmajor: 1, Devminor: 3}, nil},
@@ -199,8 +210,9 @@ func TestGuestRootfs(t *testing.T) {
 		}
 		return stdout.String()
 	}
-	list := []string{tag, "/probe", "list", "/owned", "/owned/file", "/hard1", "/hard2", "/null", "/fifo", "/suid", "/link", "/gone", "/dir/old", "/dir/new", "/new"}
+	list := []string{tag, "/probe", "list", "/caps", "/owned", "/owned/file", "/hard1", "/hard2", "/null", "/fifo", "/suid", "/link", "/gone", "/dir/old", "/dir/new", "/new"}
 	want := []string{
+		"/caps 100755 0:0 links=1 \"capable\" security.capability=0100000200200000000000000000000000000000 user.note=6b657074\n",
 		"/owned 40750 1000:1000 links=2\n",
 		"/owned/file 100640 1000:1000 links=1 \"app's\"\n",
 		"/hard1 100644 0:0 links=2 \"one file\"\n",
