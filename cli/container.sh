@@ -53,7 +53,9 @@ else
     pipes=/run/timmy-runtime/pipes
     mkdir -p "$pipes"
     mkfifo "$pipes/in" "$pipes/out" "$pipes/err"
-    cat <&6 >"$pipes/in" 3>&- 4>&- 5>&- 7>&- &
+    # dd passes on each piece of the input as it comes, where cat waits
+    # for the next one.
+    dd bs=65536 <&6 >"$pipes/in" 2>/dev/null 3>&- 4>&- 5>&- 7>&- &
     input_pid=$!
     cat <"$pipes/out" >&3 4>&- 5>&- 6>&- 7>&- &
     output_pid=$!

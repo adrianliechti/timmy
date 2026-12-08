@@ -1162,6 +1162,24 @@ func testGuestDaemon(t *testing.T, tag string) {
 	if exitCode(inspect) != 0 {
 		t.Fatalf("exec: %+v", inspect)
 	}
+	// A line of input reaches the process at once, and its answer the
+	// client.
+	var created container.ExecCreateResponse
+	td.must("POST", "/containers/"+server+"/exec", container.ExecCreateRequest{Cmd: []string{"/probe", "echo-lines"}, AttachStdin: true, AttachStdout: true}, &created)
+	conn, r = td.hijack("/exec/"+created.ID+"/start", container.ExecStartRequest{})
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	for _, line := range []string{"first\n", "second\n"} {
+		io.WriteString(conn, line)
+		var header [8]byte
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			t.Fatalf("the answer to %q: %v", line, err)
+		}
+		answer := make([]byte, binary.BigEndian.Uint32(header[4:]))
+		if _, err := io.ReadFull(r, answer); err != nil || string(answer) != line {
+			t.Fatalf("the answer to %q: %q %v", line, answer, err)
+		}
+	}
+	conn.CloseWrite()
 	r, _ = exec(container.ExecCreateRequest{Cmd: []string{"/probe", "tty"}, Tty: true, AttachStdout: true, AttachStderr: true}, "")
 	if output, err := io.ReadAll(r); err != nil || string(output) != "tty stdout and stderr" {
 		t.Fatalf("exec with a terminal: %q %v", output, err)

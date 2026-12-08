@@ -46,7 +46,9 @@ case $request in
     # The streams of the process are pipes, which it can open again as
     # /dev/stdout, unlike streams of the host.
     mkfifo "$dir/$id.in" "$dir/$id.out" "$dir/$id.err"
-    cat <&6 >"$dir/$id.in" 3>&- 4>&- 5>&- 7>&- &
+    # dd passes on each piece of the input as it comes, where cat waits
+    # for the next one.
+    dd bs=65536 <&6 >"$dir/$id.in" 2>/dev/null 3>&- 4>&- 5>&- 7>&- &
     input_pid=$!
     cat <"$dir/$id.out" >&3 4>&- 5>&- 6>&- 7>&- &
     output_pid=$!

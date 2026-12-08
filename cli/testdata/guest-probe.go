@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,12 @@ func main() {
 		fmt.Println(runtime.GOARCH, "stdout")
 		fmt.Fprintln(os.Stderr, runtime.GOARCH, "stderr")
 		os.Exit(23)
+	case "echo-lines":
+		// Each line as it comes, as a shell answers a command.
+		input := bufio.NewScanner(os.Stdin)
+		for input.Scan() {
+			fmt.Println(input.Text())
+		}
 	case "echo-input":
 		_, err := io.Copy(os.Stdout, os.Stdin)
 		check(err)
