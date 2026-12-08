@@ -38,7 +38,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	if err != nil {
 		return err
 	}
-	cfg := roomette.Config{Kernel: kernel, Console: cmd.Stderr}
+	cfg := roomette.Config{Kernel: kernel, Console: cmd.Stderr, CPUs: j.Size.cpus, Memory: j.Size.memory}
 	// BuildKit trusts the host's certificate authorities too, such as a
 	// company's, when it pulls images and fetches files.
 	cfg.Certificates, _ = roomette.HostCertificates()
@@ -76,8 +76,10 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	}
 	cfg.InitFiles = initFiles()
 	if j.Build != nil {
-		// BuildKit pulls and fetches through the host's proxy servers.
+		// BuildKit pulls and fetches through the host's proxy servers, and
+		// runs as many steps at once as the guest has CPUs.
 		args := append([]string{"env"}, roomette.Proxies(os.Environ())...)
+		args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", max(cfg.CPUs, 1)))
 		args = append(append(args, "/bin/sh", "/run/kw-lower/timmy-worker"), j.Build...)
 		quoted := make([]string, len(args))
 		for i, arg := range args {

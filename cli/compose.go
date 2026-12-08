@@ -152,7 +152,8 @@ func serviceImage(project *types.Project, s types.ServiceConfig) (string, v1.Pla
 
 type composeBuildOptions struct {
 	noCache, pull bool
-	args          []string // NAME=VALUE, set after those of the Compose file.
+	args          []string  // NAME=VALUE, set after those of the Compose file.
+	size          sizeFlags // Of the builder's guest.
 }
 
 // buildService builds the image of a service from its build section, with the
@@ -207,6 +208,12 @@ func (cmd Command) buildService(ctx context.Context, project *types.Project, s t
 	if build.Pull || o.pull {
 		args = append(args, "--pull")
 	}
+	if o.size.cpus != "" {
+		args = append(args, "--cpus", o.size.cpus)
+	}
+	if o.size.memory != "" {
+		args = append(args, "--memory", o.size.memory)
+	}
 	platforms := []string(build.Platforms)
 	if len(platforms) == 0 {
 		platforms = []string{platform.String()}
@@ -237,9 +244,13 @@ func (cmd Command) composeBuild(ctx context.Context, source composeSource, args 
 	f.BoolVar(&o.noCache, "no-cache", false, "Build without cached layers")
 	f.BoolVar(&o.pull, "pull", false, "Resolve base images from the registry")
 	f.StringArrayVar(&o.args, "build-arg", nil, "Build argument NAME=VALUE for all services (repeatable)")
+	o.size.add(f, "CPUs of the builder's guest, a whole number up to 16 (default 1)", "Memory of the builder's guest, such as 4g (default 3g)")
 	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	if _, err := o.size.get(); err != nil {
 		return err
 	}
 	project, err := source.load(ctx, f.Args(), false)

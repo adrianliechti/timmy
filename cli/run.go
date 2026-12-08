@@ -30,6 +30,7 @@ type runOptions struct {
 	pull, workdir, user string
 	entrypoint          []string // Replaces the image's entrypoint and command unless nil.
 	platform            v1.Platform
+	size                guestSize // The guest's CPUs and memory, where not the default.
 	command             []string
 	env                 []string
 	ports               []publishedPort
@@ -103,6 +104,8 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f.StringVar(&o.workdir, "cwd", "", "Working directory inside the container")
 	f.StringVarP(&o.user, "user", "u", "", "Container user or UID, optionally followed by :GROUP or :GID")
 	f.StringVar(&o.pull, "pull", "missing", "Pull policy (always, missing or never)")
+	var size sizeFlags
+	size.add(f, "CPUs of the container's guest, a whole number up to 16 (default 1)", "Memory of the container's guest, such as 512m or 2g (default 3g)")
 	env := f.StringArrayP("env", "e", nil, "Set NAME=VALUE or inherit NAME from the host (repeatable)")
 	envFiles := f.StringArray("env-file", nil, "Read environment variables from a file (repeatable)")
 	ports := f.StringArrayP("publish", "p", nil, "Publish [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable)")
@@ -162,6 +165,9 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		return o, err
 	}
 	o.platform = *chosen
+	if o.size, err = size.get(); err != nil {
+		return o, err
+	}
 	for _, s := range *ports {
 		p, err := parsePort(s)
 		if err != nil {

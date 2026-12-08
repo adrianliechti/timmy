@@ -176,7 +176,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	defer log.Close()
 	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, Loopback: o.loopback, Sockets: sockets,
-		Shares: services.mounts, InitFiles: files})
+		Shares: services.mounts, InitFiles: files, CPUs: o.size.cpus, Memory: o.size.memory})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
 	}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/adrianliechti/roomette"
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/go-units"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/spf13/pflag"
 )
@@ -128,11 +129,13 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 			fmt.Fprintf(cmd.Stderr, "Service %s: port %d/%s is published at %s\n", name, port.guest, port.protocol, port.address)
 		}
 		s.out = Command{Name: cmd.Name, Stdin: cmd.Stdin, Stdout: run.log.writer(name, i, false), Stderr: run.log.writer(name, i, true)}
-		if ignored := unsupported(map[string]bool{
+		ignoring := unsupportedResources(s.config)
+		maps.Copy(ignoring, map[string]bool{
 			"cap_add": len(s.config.CapAdd) > 0, "devices": len(s.config.Devices) > 0,
 			"network_mode": !slices.Contains([]string{"", "bridge", "host"}, s.config.NetworkMode), "privileged": s.config.Privileged,
 			"scale": s.config.Scale != nil && *s.config.Scale > 1,
-		}); ignored != "" {
+		})
+		if ignored := unsupported(ignoring); ignored != "" {
 			fmt.Fprintf(cmd.Stderr, "Service %s: ignoring %s\n", name, ignored)
 		}
 		for _, dependency := range slices.Sorted(maps.Keys(s.config.DependsOn)) {
@@ -220,6 +223,10 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 	if o.workdir != "" && !path.IsAbs(o.workdir) {
 		return o, nil, errors.New("working_dir requires an absolute Linux path")
 	}
+	var err error
+	if o.size, err = serviceSize(s); err != nil {
+		return o, nil, err
+	}
 	for _, name := range slices.Sorted(maps.Keys(s.Environment)) {
 		// A variable without a value that the environment does not have is unset.
 		if value := s.Environment[name]; value != nil {
@@ -291,6 +298,48 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 	}
 	warnings, err := serviceFiles(project, s, &o, targets)
 	return o, warnings, err
+}
+
+// serviceSize returns the CPUs and the memory of a service's guest: its
+// limits, which the Compose file sets with cpus and mem_limit or under
+// deploy.resources.limits. The loader has made sure that the two agree
+// where both are set.
+func serviceSize(s types.ServiceConfig) (guestSize, error) {
+	cpus, cpusName := float64(s.CPUS), "cpus"
+	memory, memoryName := int64(s.MemLimit), "mem_limit"
+	if s.Deploy != nil && s.Deploy.Resources.Limits != nil {
+		limits := s.Deploy.Resources.Limits
+		if cpus == 0 {
+			cpus, cpusName = float64(limits.NanoCPUs), "deploy.resources.limits.cpus"
+		}
+		if memory == 0 {
+			memory, memoryName = int64(limits.MemoryBytes), "deploy.resources.limits.memory"
+		}
+	}
+	var size guestSize
+	var err error
+	if size.cpus, err = guestCPUs(cpusName, strconv.FormatFloat(cpus, 'g', -1, 32), cpus); err != nil {
+		return size, err
+	}
+	size.memory, err = guestMemory(memoryName, units.BytesSize(float64(memory)), memory)
+	return size, err
+}
+
+// unsupportedResources names the settings of a service's resources that a
+// guest does not have: it has its CPUs and its memory, and nothing to share
+// them out or to limit more.
+func unsupportedResources(s types.ServiceConfig) map[string]bool {
+	ignored := map[string]bool{
+		"cpu_count": s.CPUCount != 0, "cpu_percent": s.CPUPercent != 0, "cpu_period": s.CPUPeriod != 0, "cpu_quota": s.CPUQuota != 0,
+		"cpu_rt_period": s.CPURTPeriod != 0, "cpu_rt_runtime": s.CPURTRuntime != 0, "cpu_shares": s.CPUShares != 0, "cpuset": s.CPUSet != "",
+		"mem_reservation": s.MemReservation != 0, "memswap_limit": s.MemSwapLimit != 0, "mem_swappiness": s.MemSwappiness != 0,
+		"oom_kill_disable": s.OomKillDisable, "oom_score_adj": s.OomScoreAdj != 0, "pids_limit": s.PidsLimit != 0,
+	}
+	if s.Deploy != nil {
+		ignored["deploy.resources.limits.pids"] = s.Deploy.Resources.Limits != nil && s.Deploy.Resources.Limits.Pids != 0
+		ignored["deploy.resources.reservations"] = s.Deploy.Resources.Reservations != nil
+	}
+	return ignored
 }
 
 // serviceFiles adds the configs and secrets of a service to its options: a

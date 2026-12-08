@@ -52,9 +52,9 @@ fi
 exec crun --cgroup-manager=disabled "$@"
 CRUN
 chmod 755 /run/timmy-crun
-cat >/run/timmy-buildkit.toml <<'TOML'
+cat >/run/timmy-buildkit.toml <<TOML
 [worker.oci]
-  max-parallelism = 1
+  max-parallelism = ${TIMMY_CPUS:-1}
 TOML
 buildkitd --config /run/timmy-buildkit.toml --root "$base/cache" --addr "$BUILDKIT_HOST" \
     --containerd-worker=false --oci-worker=true --oci-worker-net=host \

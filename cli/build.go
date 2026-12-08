@@ -23,6 +23,7 @@ type job struct {
 	LegacyTag  string
 	Disk       string
 	Result     string
+	Size       guestSize // The builder's CPUs and memory, where not the default.
 }
 
 type buildOptions struct {
@@ -55,6 +56,8 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default linux/arm64")
 	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
 	builder := f.String("builder", "roomette", "BuildKit worker in the Roomette guest")
+	var size sizeFlags
+	size.add(f, "CPUs of the builder's guest, a whole number up to 16 (default 1)", "Memory of the builder's guest, such as 4g (default 3g)")
 	output := f.StringP("output", "o", "", "Export an OCI archive, e.g. type=oci,dest=image.tar")
 	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
 	noCache := f.Bool("no-cache", false, "Build without cached layers")
@@ -76,10 +79,13 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	if *builder != "roomette" {
 		return b, fmt.Errorf("unknown builder %q (available builder: roomette)", *builder)
 	}
+	var err error
+	if b.Size, err = size.get(); err != nil {
+		return b, err
+	}
 	if b.push && len(*tags) == 0 {
 		return b, errors.New("--push requires at least one --tag")
 	}
-	var err error
 	b.ContextDir, err = filepath.Abs(context)
 	if err != nil {
 		return b, err
