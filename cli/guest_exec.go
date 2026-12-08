@@ -9,13 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/adrianliechti/roomette"
-	"github.com/adrianliechti/timmy/internal/share"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -29,7 +26,7 @@ var errNotStarted = errors.New("the container is not running")
 // A guestProcess is what runs in a container's guest beside the container's
 // own process: a process of the container, as crun exec starts it, or a
 // shell command of the guest, which finds the container's process as
-// $TIMMY_PID and its files below /proc/$TIMMY_PID/root.
+// $TIMMY_PID and its files at $TIMMY_ROOT, below /proc/$TIMMY_PID/root.
 type guestProcess struct {
 	process *specs.Process
 	command string
@@ -178,26 +175,4 @@ func cmpWriter(w io.Writer) io.Writer {
 		return io.Discard
 	}
 	return w
-}
-
-// mountCopies gives the guest the archives of copies, which the container's
-// script unpacks into the container's files before it starts. They are all
-// in one directory of the host.
-func (s *guestServices) mountCopies(copies []archiveCopy, files map[string][]byte, setup *strings.Builder) error {
-	if len(copies) == 0 {
-		return nil
-	}
-	sh, err := share.Open(filepath.Dir(copies[0].Archive), true)
-	if err != nil {
-		return err
-	}
-	s.shares = append(s.shares, sh)
-	s.mounts = append(s.mounts, roomette.Share{Tag: "copies", FS: sh.FS})
-	setup.WriteString("mkdir -p /run/timmy-copies\nmount -t virtiofs -o ro copies /run/timmy-copies\n")
-	var list strings.Builder
-	for _, c := range copies {
-		fmt.Fprintf(&list, "%s %s\n", filepath.Base(c.Archive), c.Dir)
-	}
-	files["timmy-copies"] = []byte(list.String())
-	return nil
 }

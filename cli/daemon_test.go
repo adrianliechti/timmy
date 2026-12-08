@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
 	"cmp"
@@ -1100,7 +1101,7 @@ func testGuestDaemon(t *testing.T, tag string) {
 	}
 
 	id := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "echo-input"}, OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true}, container.HostConfig{})
-	defer td.call("DELETE", "/containers/"+id+"?force=1", nil, nil)
+	defer func() { td.call("DELETE", "/containers/"+id+"?force=1", nil, nil) }()
 	conn, r := td.hijack("/containers/"+id+"/attach?stream=1&stdin=1&stdout=1&stderr=1", nil)
 	td.must("POST", "/containers/"+id+"/start", nil, nil)
 	io.WriteString(conn, "guest input")
@@ -1119,7 +1120,7 @@ func testGuestDaemon(t *testing.T, tag string) {
 		Image: tag, Cmd: []string{"/probe", "serve"}, ExposedPorts: network.PortSet{network.MustParsePort("8042/tcp"): {}},
 		Healthcheck: &container.HealthConfig{Test: []string{"CMD", "/probe", "child"}, Interval: 200 * time.Millisecond},
 	}, container.HostConfig{NetworkMode: "bridge", PortBindings: network.PortMap{network.MustParsePort("8042/tcp"): {{HostIP: netip.MustParseAddr("127.0.0.1")}}}})
-	defer td.call("DELETE", "/containers/"+server+"?force=1", nil, nil)
+	defer func() { td.call("DELETE", "/containers/"+server+"?force=1", nil, nil) }()
 	td.must("POST", "/containers/"+server+"/start", nil, nil)
 	eventually(t, "a healthy server", func() bool {
 		h := td.inspect(server).State.Health
@@ -1189,4 +1190,64 @@ func testGuestDaemon(t *testing.T, tag string) {
 	if c := td.inspect(server); c.State.Running || c.State.Health.Status != container.Unhealthy {
 		t.Fatalf("stopped: %+v %+v", c.State, c.State.Health)
 	}
+
+	// docker cp works with the files of a container that does not run, and
+	// they stay from one run to the next, and from one daemon to the next.
+	kept := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "keep"}}, container.HostConfig{})
+	defer func() { td.call("DELETE", "/containers/"+kept+"?force=1", nil, nil) }()
+	var archive bytes.Buffer
+	tw := tar.NewWriter(&archive)
+	tw.WriteHeader(&tar.Header{Name: "copied/", Typeflag: tar.TypeDir, Mode: 0755})
+	tw.WriteHeader(&tar.Header{Name: "copied/hello", Typeflag: tar.TypeReg, Mode: 0644, Size: 6})
+	io.WriteString(tw, "hello\n")
+	tw.Close()
+	resp = td.send("PUT", "/containers/"+kept+"/archive?path=/", &archive, http.Header{"Content-Type": {"application/x-tar"}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("copy into a container that does not run: %s", resp.Status)
+	}
+	stat := func(path string) pathStat {
+		t.Helper()
+		resp := td.send("HEAD", "/containers/"+kept+"/archive?path="+path, nil, nil)
+		resp.Body.Close()
+		data, err := base64.StdEncoding.DecodeString(resp.Header.Get("X-Docker-Container-Path-Stat"))
+		var s pathStat
+		if err == nil {
+			err = json.Unmarshal(data, &s)
+		}
+		if resp.StatusCode != http.StatusOK || err != nil {
+			t.Fatalf("stat %s: %s %v", path, resp.Status, err)
+		}
+		return s
+	}
+	if s := stat("/copied/hello"); s.Size != 6 || s.Mode != 0644 {
+		t.Fatalf("stat of a copy: %+v", s)
+	}
+	run := func(want string) {
+		t.Helper()
+		td.must("POST", "/containers/"+kept+"/start", nil, nil)
+		if code := td.wait(kept); code != 0 {
+			t.Fatalf("exit code %d", code)
+		}
+		if stdout, _ := td.logs(kept); !strings.HasSuffix(stdout, want) {
+			t.Fatalf("logs: %q, want %q at the end", stdout, want)
+		}
+	}
+	run("hello\nrun\n")
+	resp = td.send("GET", "/containers/"+kept+"/archive?path=/kept", nil, nil)
+	copied := tar.NewReader(resp.Body)
+	h, err := copied.Next()
+	var data []byte
+	if err == nil {
+		data, err = io.ReadAll(copied)
+	}
+	resp.Body.Close()
+	if err != nil || h.Name != "kept" || string(data) != "run\n" {
+		t.Fatalf("copy from a container that does not run: %v %q %v", h, data, err)
+	}
+	run("hello\nrun\nrun\n")
+	td.close()
+	td = newTestDaemon(t, os.Getenv("TIMMY_HOME"))
+	td.d.run = td.d.runGuest
+	run("hello\nrun\nrun\nrun\n")
 }

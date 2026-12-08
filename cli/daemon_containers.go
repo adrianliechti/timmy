@@ -85,7 +85,6 @@ type containerRecord struct {
 	Networks     map[string]*network.EndpointSettings // By name, each with its NetworkID.
 	State        containerState
 	RestartCount int
-	Copies       []archiveCopy `json:",omitempty"` // Archives for its files, which its next start unpacks.
 }
 
 type containerState struct {
@@ -109,6 +108,7 @@ type daemonContainer struct {
 	mu         sync.Mutex
 	rec        containerRecord
 	run        *containerRun // The run that starts or runs.
+	files      chan struct{} // While a guest has its files and it does not run: closed after.
 	supervised bool          // Its runs are supervised: it runs, or restarts.
 	wake       chan struct{} // Closed to end the wait for a restart.
 	exits      int           // The runs that have ended.
@@ -345,7 +345,7 @@ func (c *daemonContainer) prepareLocked() (*containerRun, runOptions, error) {
 		image: rec.ImageID, pull: "never", platform: rec.Platform, tty: cfg.Tty,
 		user: cfg.User, workdir: cfg.WorkingDir, command: cfg.Cmd, entrypoint: cfg.Entrypoint,
 		readOnly: host.ReadonlyRootfs, init: host.Init != nil && *host.Init,
-		hostname: cfg.Hostname, stopSignal: cfg.StopSignal, dir: c.dir, copies: rec.Copies,
+		hostname: cfg.Hostname, stopSignal: cfg.StopSignal, dir: c.dir,
 	}
 	if o.entrypoint == nil {
 		o.entrypoint = []string{}
@@ -737,17 +737,19 @@ func (c *daemonContainer) supervise(run *containerRun, o runOptions) {
 func (c *daemonContainer) runOnce(run *containerRun, o runOptions) (int, error) {
 	d := c.d
 	c.mu.Lock()
+	// A guest that has the files of the container ends before its own starts.
+	for c.files != nil {
+		files := c.files
+		c.mu.Unlock()
+		<-files
+		c.mu.Lock()
+	}
 	c.run = run
 	c.mu.Unlock()
 	onStarted := func(g runningGuest) {
 		c.mu.Lock()
 		run.guest = g
 		c.rec.State = containerState{Status: container.StateRunning, StartedAt: time.Now()}
-		if len(c.rec.Copies) > 0 {
-			// The guest has unpacked them before the process started.
-			c.rec.Copies = nil
-			os.RemoveAll(filepath.Join(c.dir, "copies"))
-		}
 		c.saveLocked()
 		c.changedLocked()
 		c.eventLocked(events.ActionStart)

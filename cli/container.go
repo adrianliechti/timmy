@@ -172,9 +172,6 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
 		return err
 	}
-	if err = services.mountCopies(o.copies, files, &setup); err != nil {
-		return err
-	}
 	if o.attach != nil {
 		o.attach(&services, spec, accounts)
 	}

@@ -40,6 +40,19 @@ func main() {
 		for input.Scan() {
 			fmt.Println(input.Text())
 		}
+	case "keep":
+		// What docker cp gave the container, and what each of its runs
+		// added to a file of its own.
+		data, err := os.ReadFile("/copied/hello")
+		check(err)
+		f, err := os.OpenFile("/kept", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		check(err)
+		_, err = f.WriteString("run\n")
+		check(err)
+		check(f.Close())
+		kept, err := os.ReadFile("/kept")
+		check(err)
+		fmt.Print(string(data), string(kept))
 	case "echo-input":
 		_, err := io.Copy(os.Stdout, os.Stdin)
 		check(err)

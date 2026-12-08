@@ -66,15 +66,10 @@ type runOptions struct {
 	input   io.Reader        // Its standard input, which a Close of its own ends.
 	console specs.Box        // The first size of its terminal.
 	resize  <-chan specs.Box // The sizes that its terminal takes after.
-	copies  []archiveCopy    // To unpack into its files before it starts.
 	// attach is called before the guest starts, with what reaches it, the
 	// container's runtime spec and its image's accounts.
 	attach func(services *guestServices, spec *specs.Spec, accounts imageAccounts)
 }
-
-// An archiveCopy is a tar file of the host for the files of a container,
-// below dir.
-type archiveCopy struct{ Archive, Dir string }
 
 type publishedPort struct {
 	protocol, address string

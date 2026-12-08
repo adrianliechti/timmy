@@ -1,9 +1,11 @@
 # Runs a process for the host while a container runs: one in the container,
 # as crun exec does, or a shell command of the guest's own, which finds the
-# container's files below /proc/$TIMMY_PID/root. Its output goes to the host
-# on 3 and 4, its input comes on 6 and the sizes of its terminal on 7. The
-# host says what to run in a line on 5, may ask there for a signal to be sent
-# to it, and gets EXIT and the status back.
+# container's process as $TIMMY_PID and its files at $TIMMY_ROOT. A guest
+# that has the files of a container that does not run runs only the latter,
+# without $TIMMY_PID. Its output goes to the host on 3 and 4, its input
+# comes on 6 and the sizes of its terminal on 7. The host says what to run
+# in a line on 5, may ask there for a signal to be sent to it, and gets EXIT
+# and the status back.
 set -u
 dir=/run/timmy-exec
 mkdir -p "$dir"

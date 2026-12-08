@@ -4,13 +4,6 @@ mountpoint -q /data
 [ -d /data/container/rootfs ] || { echo "The image's disk has no root file system" >&2; exit 1; }
 mkdir -p /run/timmy-runtime
 cd /data/container
-# Archives that the host gives the container's files, each with its directory.
-if [ -f /run/kw-lower/timmy-copies ]; then
-    while read -r archive dir; do
-        mkdir -p "rootfs$dir"
-        tar --numeric-owner -xf "/run/timmy-copies/$archive" -C "rootfs$dir"
-    done </run/kw-lower/timmy-copies
-fi
 cp /run/kw-lower/timmy-spec config.json
 if [ -e /proc/self/fd/7 ]; then
     # The container has its own devpts mount. Its stdin identifies the slave.
@@ -33,7 +26,7 @@ fi
     while read -r request argument streams <&5; do
         case $request in
         STOP) kill -s "$argument" "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true ;;
-        EXEC) TIMMY_PID=$pid kwbox vsock open $streams -- /bin/bash /run/kw-lower/timmy-exec "$argument" 5>&- & ;;
+        EXEC) TIMMY_PID=$pid TIMMY_ROOT=/proc/$pid/root kwbox vsock open $streams -- /bin/bash /run/kw-lower/timmy-exec "$argument" 5>&- & ;;
         esac
     done
 ) 3>&- 4>&- 6>&- 7>&- &
