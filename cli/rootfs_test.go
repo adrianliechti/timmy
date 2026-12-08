@@ -171,7 +171,7 @@ func TestGuestRootfs(t *testing.T) {
 		{tar.Header{Name: "probe", Mode: 0755}, program},
 		{tar.Header{Name: "etc/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
 		{tar.Header{Name: "etc/passwd"}, []byte("root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n")},
-		{tar.Header{Name: "etc/group"}, []byte("root:x:0:\napp:x:1000:\n")},
+		{tar.Header{Name: "etc/group"}, []byte("root:x:0:\napp:x:1000:\nstaff:x:50:app\n")},
 		{tar.Header{Name: "owned/", Typeflag: tar.TypeDir, Mode: 0750, Uid: 1000, Gid: 1000}, nil},
 		{tar.Header{Name: "owned/file", Mode: 0640, Uid: 1000, Gid: 1000}, []byte("app's")},
 		{tar.Header{Name: "caps", Mode: 0755, PAXRecords: attrs(map[string]string{"security.capability": string(capability), "user.note": "kept"})}, []byte("capable")},
@@ -184,6 +184,19 @@ func TestGuestRootfs(t *testing.T) {
 		{tar.Header{Name: "gone"}, []byte("removed by the next layer")},
 		{tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
 		{tar.Header{Name: "dir/old"}, []byte("hidden by the next layer")},
+		// What fills a volume, through links, as /var/run goes to /run.
+		{tar.Header{Name: "srv/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
+		{tar.Header{Name: "srv/www/", Typeflag: tar.TypeDir, Mode: 0750, Uid: 33, Gid: 33}, nil},
+		{tar.Header{Name: "srv/www/index.html", Mode: 0644, Uid: 33, Gid: 33}, []byte("hello")},
+		{tar.Header{Name: "srv/www/locked/", Typeflag: tar.TypeDir, Mode: 0555}, nil},
+		{tar.Header{Name: "srv/www/locked/file", Mode: 0444}, []byte("fixed")},
+		{tar.Header{Name: "srv/www/same", Typeflag: tar.TypeLink, Linkname: "srv/www/index.html"}, nil},
+		{tar.Header{Name: "srv/www/null", Typeflag: tar.TypeChar, Mode: 0666, Devmajor: 1, Devminor: 3}, nil},
+		{tar.Header{Name: "srv/www/abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}, nil},
+		{tar.Header{Name: "web", Typeflag: tar.TypeSymlink, Linkname: "srv/www"}, nil},
+		{tar.Header{Name: "var/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
+		{tar.Header{Name: "var/site", Typeflag: tar.TypeSymlink, Linkname: "../web"}, nil},
+		{tar.Header{Name: "loop", Typeflag: tar.TypeSymlink, Linkname: "loop"}, nil},
 	})
 	second := testLayer(t, []tarEntry{
 		{tar.Header{Name: ".wh.gone"}, nil},
@@ -253,5 +266,49 @@ func TestGuestRootfs(t *testing.T) {
 	check("after two containers at once")
 	if got := run("--read-only", tag, "/probe", "read-only"); !strings.Contains(got, "read-only file system") {
 		t.Fatalf("a read-only root: %s", got)
+	}
+
+	// The user is the image's.
+	for _, tc := range [][2]string{{"app", "1000 1000 [50]"}, {"app:app", "1000 1000 []"}, {"1000:50", "1000 50 []"}, {"", "0 0 []"}} {
+		if got := run("--user", tc[0], tag, "/probe", "id"); got != tc[1]+"\n" {
+			t.Errorf("user %q: %q", tc[0], got)
+		}
+	}
+	var stderr bytes.Buffer
+	if err := (Command{Stdout: io.Discard, Stderr: &stderr}).Run(t.Context(), []string{"run", "--rm", "--user", "nobody", tag, "/probe", "id"}); err == nil {
+		t.Error("ran as a user that the image does not have")
+	}
+
+	// An empty volume gets the image's files, once, also when two
+	// containers mount it at once, and also when it is read-only.
+	files := []string{tag, "/probe", "files", "/var/site/.", "/var/site/index.html", "/var/site/same", "/var/site/locked", "/var/site/locked/file", "/var/site/abs", "/var/site/null"}
+	filled := "/var/site/. 40750 33:33\n" +
+		"/var/site/index.html 100644 33:33 \"hello\"\n" +
+		"/var/site/same 100644 33:33 \"hello\"\n" +
+		"/var/site/locked 40755 0:0\n" +
+		"/var/site/locked/file 100444 0:0 \"fixed\"\n" +
+		"/var/site/abs 120777 0:0 -> /etc/passwd\n" +
+		"/var/site/null: no such file or directory\n"
+	var outs [2]string
+	for i := range outs {
+		wg.Go(func() { outs[i] = run(append([]string{"-v", "site:/var/site"}, files...)...) })
+	}
+	wg.Wait()
+	for _, got := range append(outs[:], run(append([]string{"-v", "readonly:/var/site:ro"}, files...)...)) {
+		if got != filled {
+			t.Fatalf("a filled volume has:\n%s\nnot:\n%s", got, filled)
+		}
+	}
+	volume := filepath.Join(os.Getenv("TIMMY_HOME"), "volumes", "site")
+	if err := os.WriteFile(filepath.Join(volume, "index.html"), []byte("mine"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := run("-v", "site:/srv/www", tag, "/probe", "files", "/srv/www/index.html"); got != "/srv/www/index.html 100644 33:33 \"mine\"\n" {
+		t.Fatalf("a volume with files was filled again: %s", got)
+	}
+	stderr.Reset()
+	err = (Command{Stdout: io.Discard, Stderr: &stderr}).Run(t.Context(), []string{"run", "--rm", "-v", "loop:/loop/x", tag, "/probe", "id"})
+	if err == nil || !strings.Contains(err.Error(), "too many symbolic links in /loop/x") {
+		t.Fatalf("a volume at a loop: %v\n%s", err, &stderr)
 	}
 }

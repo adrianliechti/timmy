@@ -325,20 +325,16 @@ func TestLogout(t *testing.T) {
 	}
 }
 
-// testArchive writes a tar of an image's file system.
-func testArchive(t *testing.T, headers ...tar.Header) string {
+// testArchive is a tar archive of the files that headers make. A regular
+// file has its content in Linkname.
+func testArchive(t *testing.T, headers ...tar.Header) []byte {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "rootfs.tar")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	w := tar.NewWriter(f)
+	var b bytes.Buffer
+	w := tar.NewWriter(&b)
 	for _, h := range headers {
 		body := ""
 		if h.Typeflag == tar.TypeReg {
-			body = h.Linkname // The tests keep the content there.
+			body = h.Linkname
 			h.Linkname, h.Size = "", int64(len(body))
 		}
 		if err := w.WriteHeader(&h); err != nil {
@@ -351,42 +347,50 @@ func testArchive(t *testing.T, headers ...tar.Header) string {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return path
+	return b.Bytes()
 }
 
+// A volume gets the files of the directory that the guest sends, with their
+// modes, times and owners. Its directories stay writable for their owner.
 func TestFillVolume(t *testing.T) {
 	when := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	// As GNU tar makes it of the directory /srv/www of the image.
 	archive := testArchive(t,
-		tar.Header{Name: "srv/", Typeflag: tar.TypeDir, Mode: 0755, ModTime: when},
-		tar.Header{Name: "srv/www/", Typeflag: tar.TypeDir, Mode: 0750, Uid: 33, Gid: 33, ModTime: when},
-		tar.Header{Name: "srv/www/index.html", Typeflag: tar.TypeReg, Mode: 0644, Uid: 33, Gid: 33, Linkname: "hello", ModTime: when},
-		tar.Header{Name: "srv/www/locked/", Typeflag: tar.TypeDir, Mode: 0555, ModTime: when},
-		tar.Header{Name: "srv/www/locked/file", Typeflag: tar.TypeReg, Mode: 0444, Linkname: "fixed", ModTime: when},
-		tar.Header{Name: "srv/www/same", Typeflag: tar.TypeLink, Linkname: "srv/www/index.html"},
-		tar.Header{Name: "srv/www/passwd", Typeflag: tar.TypeLink, Linkname: "etc/passwd"},
-		tar.Header{Name: "srv/www/abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
-		tar.Header{Name: "srv/www/null", Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3},
-		tar.Header{Name: "etc/passwd", Typeflag: tar.TypeReg, Mode: 0644, Linkname: "root:x:0:0"},
-		// The target goes through links, as /var/run does to /run.
-		tar.Header{Name: "web", Typeflag: tar.TypeSymlink, Linkname: "srv/www"},
-		tar.Header{Name: "var/", Typeflag: tar.TypeDir, Mode: 0755},
-		tar.Header{Name: "var/site", Typeflag: tar.TypeSymlink, Linkname: "../web"},
-		tar.Header{Name: "loop", Typeflag: tar.TypeSymlink, Linkname: "loop"},
-		tar.Header{Name: "top", Typeflag: tar.TypeSymlink, Linkname: "/"},
+		tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0750, Uid: 33, Gid: 33, ModTime: when},
+		tar.Header{Name: "./index.html", Typeflag: tar.TypeReg, Mode: 0644, Uid: 33, Gid: 33, Linkname: "hello", ModTime: when},
+		tar.Header{Name: "./locked/", Typeflag: tar.TypeDir, Mode: 0555, ModTime: when},
+		tar.Header{Name: "./locked/file", Typeflag: tar.TypeReg, Mode: 0444, Linkname: "fixed", ModTime: when},
+		tar.Header{Name: "./same", Typeflag: tar.TypeLink, Linkname: "./index.html"},
+		tar.Header{Name: "./elsewhere", Typeflag: tar.TypeLink, Linkname: "./missing"},
+		tar.Header{Name: "./abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		tar.Header{Name: "./null", Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3},
 	)
 	dir := t.TempDir()
-	fill := func(name, target string) (map[string]string, error) {
+	fill := func(name, reply string) (map[string]string, error) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Join(dir, name), 0755); err != nil {
 			t.Fatal(err)
 		}
+		lock, err := claimVolumeFill(t.Context(), dir, name)
+		if err != nil || lock == nil {
+			return nil, err
+		}
+		defer lock.Close()
 		owners := map[string]string{}
-		err := fillVolume(t.Context(), dir, name, archive, target, func(name string, uid, gid int) {
+		var answer bytes.Buffer
+		guest := struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader(reply), &answer}
+		err = receiveVolumeFill(guest, filepath.Join(dir, name), func(name string, uid, gid int) {
 			owners[name] = fmt.Sprintf("%d:%d", uid, gid)
 		})
+		if err == nil && answer.String() != "OK\n" {
+			t.Fatalf("answered %q", &answer)
+		}
 		return owners, err
 	}
-	owners, err := fill("site", "/var/site/")
+	owners, err := fill("site", "DIR\n"+string(archive))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +409,7 @@ func TestFillVolume(t *testing.T) {
 	if link, err := os.Readlink(filepath.Join(vol, "abs")); err != nil || link != "/etc/passwd" {
 		t.Fatalf("symlink: %q, %v", link, err)
 	}
-	for _, name := range []string{"passwd", "null"} {
+	for _, name := range []string{"elsewhere", "null"} {
 		if _, err := os.Lstat(filepath.Join(vol, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s was copied: %v", name, err)
 		}
@@ -429,21 +433,20 @@ func TestFillVolume(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(vol, "index.html"), []byte("mine"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fill("site", "/srv/www"); err != nil || read("index.html") != "mine" {
+	if _, err := fill("site", "DIR\n"+string(archive)); err != nil || read("index.html") != "mine" {
 		t.Fatalf("refilled a volume with files: %v", err)
 	}
-	// Nothing comes from a file, a path that is not there, the whole file
-	// system, or a loop.
-	for _, target := range []string{"/etc/passwd", "/missing", "/top", "/srv/.."} {
-		if _, err := fill("empty", target); err != nil {
-			t.Fatalf("%s: %v", target, err)
-		}
-		if entries, _ := os.ReadDir(filepath.Join(dir, "empty")); len(entries) != 0 {
-			t.Fatalf("%s filled the volume with %v", target, entries)
-		}
+	// The guest found nothing to fill it with, or why it could not.
+	if _, err := fill("empty", "NONE\n"); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := fill("loop", "/loop/x"); err == nil {
-		t.Fatal("followed a loop")
+	if entries, _ := os.ReadDir(filepath.Join(dir, "empty")); len(entries) != 0 {
+		t.Fatalf("filled the volume with %v", entries)
+	}
+	for _, reply := range []string{"ERROR too many symbolic links in /loop/x\n", "", "DIR\nnot an archive"} {
+		if _, err := fill("empty", reply); err == nil {
+			t.Errorf("filled from %q", reply)
+		}
 	}
 }
 

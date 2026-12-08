@@ -58,6 +58,30 @@ func main() {
 		data, err = os.ReadFile("/new")
 		check(err)
 		fmt.Printf("/new %q\n", data)
+	case "files":
+		// Each file of a volume: its type and mode, owner, and content or
+		// target.
+		for _, name := range os.Args[2:] {
+			var st syscall.Stat_t
+			if err := syscall.Lstat(name, &st); err != nil {
+				fmt.Printf("%s: %v\n", name, err)
+				continue
+			}
+			line := fmt.Sprintf("%s %o %d:%d", name, st.Mode, st.Uid, st.Gid)
+			if target, err := os.Readlink(name); err == nil {
+				line += " -> " + target
+			}
+			if st.Mode&syscall.S_IFMT == syscall.S_IFREG {
+				data, err := os.ReadFile(name)
+				check(err)
+				line += fmt.Sprintf(" %q", truncate(data))
+			}
+			fmt.Println(line)
+		}
+	case "id":
+		groups, err := os.Getgroups()
+		check(err)
+		fmt.Println(os.Getuid(), os.Getgid(), groups)
 	case "read-only":
 		err := os.WriteFile("/new", nil, 0644)
 		fmt.Println("write to a read-only root:", err)
