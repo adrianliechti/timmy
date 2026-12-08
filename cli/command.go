@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 )
@@ -21,10 +22,13 @@ func QuietLogs() {
 // Command runs the subcommands in the caller's process.
 // Its zero value uses the name "timmy" and the process's standard streams.
 type Command struct {
-	Name   string   // Full invocation shown in help, for example "mytool container".
-	Stdin  *os.File // A terminal, file, or pipe. Interactive TTY mode requires a terminal.
-	Stdout io.Writer
-	Stderr io.Writer
+	Name    string   // Full invocation shown in help, for example "mytool container".
+	Version string   // What the daemon reports as its version, "dev" unless set.
+	Stdin   *os.File // A terminal, file, or pipe. Interactive TTY mode requires a terminal.
+	Stdout  io.Writer
+	Stderr  io.Writer
+
+	keychain authn.Keychain // The registry credentials, in place of Docker's.
 }
 
 // Run executes args starting with the subcommand name. It returns an ExitStatus
@@ -89,6 +93,8 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		return nil
 	case "compose":
 		return c.compose(ctx, args[1:])
+	case "daemon":
+		return c.daemon(ctx, args[1:])
 	}
 	// The commands used to be spelled as Docker's are. Point to the new place.
 	if moved, ok := map[string]string{
@@ -115,6 +121,7 @@ Containers:
   run           Run a container
   compose       Run the services of a Compose file
   volume, v     Manage volumes: create, list, inspect, delete, prune
+  daemon        Serve the Docker API, for docker and docker compose
 
 Images:
   build         Build an image from a Dockerfile

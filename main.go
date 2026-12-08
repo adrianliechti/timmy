@@ -24,7 +24,7 @@ func main() {
 	// project means stopping them. A second one ends the process at once.
 	context.AfterFunc(ctx, stop)
 	cli.QuietLogs()
-	err := (cli.Command{}).Run(ctx, os.Args[1:])
+	err := (cli.Command{Version: version}).Run(ctx, os.Args[1:])
 	interrupted := ctx.Err() != nil
 	stop()
 	if err != nil {
