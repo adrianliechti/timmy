@@ -12,18 +12,25 @@ fi
 # them on this disk.
 rm -rf "$base/tools"
 
-stage_dir=$base/staging
-rm -rf "$stage_dir"
-mkdir -p "$stage_dir/context" "$stage_dir/result" /run/timmy-context /run/timmy-result /run/timmy-dockerfile
-tar -xf /dev/vdc -C "$stage_dir/context"
-mount --bind "$stage_dir/context" /run/timmy-context
-mount -o remount,bind,ro /run/timmy-context
-mount --bind "$stage_dir/result" /run/timmy-result
-if [ -f /run/kw-lower/timmy-Dockerfile ]; then
-    cp /run/kw-lower/timmy-Dockerfile /run/timmy-dockerfile/Dockerfile
-fi
-if [ -f /run/kw-lower/timmy-ignore ]; then
-    cp /run/kw-lower/timmy-ignore /run/timmy-dockerfile/Dockerfile.dockerignore
+# With serve, the guest serves BuildKit to the host, for the builds of
+# timmy daemon, instead of running one build.
+serve=
+if [ "${1:-}" = serve ]; then
+    serve=1
+else
+    stage_dir=$base/staging
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir/context" "$stage_dir/result" /run/timmy-context /run/timmy-result /run/timmy-dockerfile
+    tar -xf /dev/vdc -C "$stage_dir/context"
+    mount --bind "$stage_dir/context" /run/timmy-context
+    mount -o remount,bind,ro /run/timmy-context
+    mount --bind "$stage_dir/result" /run/timmy-result
+    if [ -f /run/kw-lower/timmy-Dockerfile ]; then
+        cp /run/kw-lower/timmy-Dockerfile /run/timmy-dockerfile/Dockerfile
+    fi
+    if [ -f /run/kw-lower/timmy-ignore ]; then
+        cp /run/kw-lower/timmy-ignore /run/timmy-dockerfile/Dockerfile.dockerignore
+    fi
 fi
 export BUILDKIT_HOST=unix:///run/timmy-buildkit.sock
 
@@ -59,7 +66,7 @@ TOML
 buildkitd --config /run/timmy-buildkit.toml --root "$base/cache" --addr "$BUILDKIT_HOST" \
     --containerd-worker=false --oci-worker=true --oci-worker-net=host \
     --oci-worker-snapshotter=overlayfs --oci-worker-binary=/run/timmy-crun \
-    --oci-worker-platform linux/arm64 --oci-worker-platform linux/amd64 >/run/timmy-buildkit.log 2>&1 &
+    $(for platform in ${TIMMY_PLATFORMS:-linux/arm64 linux/amd64}; do printf ' --oci-worker-platform %s' "$platform"; done) >/run/timmy-buildkit.log 2>&1 &
 pid=$!
 cleanup() {
     kill "$pid" 2>/dev/null || true
@@ -84,6 +91,15 @@ if [ -z "$ready" ]; then
     exit 1
 fi
 cat /run/timmy-workers.log >&2
+if [ -n "$serve" ]; then
+    # Each stream that the host opens to port 5000 is a connection to
+    # BuildKit. The guest serves until the host closes the stream of its
+    # port in timmy-serve.
+    kwbox vsock listen -d 5000 -- buildctl dial-stdio
+    . /run/kw-lower/timmy-serve
+    kwbox vsock open 0="$port" -- cat >/dev/null
+    exit 0
+fi
 # Only buildctl uses this helper. Its config and the per-boot token live
 # outside the build context, image layers and persistent worker cache. The
 # host answers on a stream: the token and the registry go out, a line each,

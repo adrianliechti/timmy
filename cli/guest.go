@@ -79,7 +79,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		// BuildKit pulls and fetches through the host's proxy servers, and
 		// runs as many steps at once as the guest has CPUs.
 		args := append([]string{"env"}, roomette.Proxies(os.Environ())...)
-		args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", max(cfg.CPUs, 1)))
+		args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", max(cfg.CPUs, 1)), "TIMMY_PLATFORMS="+builderPlatforms())
 		args = append(append(args, "/bin/sh", "/run/kw-lower/timmy-worker"), j.Build...)
 		quoted := make([]string, len(args))
 		for i, arg := range args {
@@ -121,6 +121,12 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		return err
 	}
 	return extractResult(out, j.Result)
+}
+
+// builderPlatforms are the platforms of BuildKit's worker, the host's
+// first: what a build that names none is for.
+func builderPlatforms() string {
+	return hostPlatform().String() + " " + otherPlatform(hostPlatform()).String()
 }
 
 func prepareCacheDisk(path, tmp string, kernel []byte) error {
