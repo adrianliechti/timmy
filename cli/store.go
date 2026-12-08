@@ -20,7 +20,6 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 )
 
 func stateDir() (string, error) {
@@ -52,44 +51,16 @@ func writeAtomic(path string, write func(io.Writer) error) error {
 	return os.Rename(f.Name(), path)
 }
 
-// rootfsCacheEntries is the number of images whose files flatRootfs and
-// rootfsDisk keep. Each takes about twice the space of its image unpacked:
-// the flattened image and its disk.
+// rootfsCacheEntries is the number of images whose disks rootfsDisk keeps.
+// Each takes a little more space than its image unpacked.
 const rootfsCacheEntries = 8
 
-// flatRootfs returns a tar file of the image's file system with its layers
-// applied. Unpacking and merging the layers takes seconds for a large image,
-// so the files of the images that ran last are kept in the rootfs directory
-// of the state, named by image digest. Runs share them and only read them.
-func flatRootfs(state string, img v1.Image) (string, error) {
-	digest, err := img.Digest()
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(state, "rootfs")
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, digest.Hex+".tar")
-	// The modification time records the last use.
-	now := time.Now()
-	if err = os.Chtimes(path, now, now); os.IsNotExist(err) {
-		flat := mutate.Extract(img)
-		err = writeAtomic(path, func(w io.Writer) error { _, e := io.Copy(w, flat); return e })
-		flat.Close()
-	}
-	if err != nil {
-		return "", err
-	}
-	pruneRootfs(dir, path)
-	return path, nil
-}
-
 // pruneRootfs removes the files of all but the images used last, among
-// them keep's: the flattened image, its disk and the lock that the disk is
-// made under, which are named by the image's digest. It also removes what
-// interrupted runs left half written. A file that another run still reads
-// stays readable to it, or on Windows cannot be removed yet.
+// them keep's: the disk, its accounts and the lock that the disk is made
+// under, which are named by the image's digest. It also removes what
+// interrupted runs left half written, and the flattened images that runs
+// read before images had disks. A file that another run still reads stays
+// readable to it, or on Windows cannot be removed yet.
 func pruneRootfs(dir, keep string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -110,6 +81,14 @@ func pruneRootfs(dir, keep string) {
 		if strings.HasPrefix(entry.Name(), ".timmy-") {
 			// A run that started within the hour may still be writing it.
 			if time.Since(info.ModTime()) > time.Hour {
+				os.Remove(path)
+			}
+			continue
+		}
+		if strings.HasSuffix(entry.Name(), ".tar") {
+			// An older timmy that runs at the same time may be about to
+			// read it.
+			if time.Since(info.ModTime()) > time.Minute {
 				os.Remove(path)
 			}
 			continue

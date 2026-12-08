@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"archive/tar"
 	"bufio"
 	"bytes"
 	"cmp"
@@ -88,14 +87,6 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	archive, err := flatRootfs(state, img)
-	if err != nil {
-		return err
-	}
-	spec, err := containerSpec(config.Config, o, archive)
-	if err != nil {
-		return err
-	}
 	var disks guestDisks
 	defer disks.close()
 	kernel, err := disks.boot()
@@ -104,7 +95,11 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	// The container starts from the image's disk, and writes to a delta of
 	// its own over it.
-	image, err := cmd.rootfsDisk(ctx, archive, tmp)
+	image, accounts, err := cmd.rootfsDisk(ctx, state, img, tmp)
+	if err != nil {
+		return err
+	}
+	spec, err := containerSpec(config.Config, o, accounts)
 	if err != nil {
 		return err
 	}
@@ -236,7 +231,7 @@ func containerEnv(image, overrides []string, tty bool) []string {
 	return result
 }
 
-func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, error) {
+func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Spec, error) {
 	cmd := c.Cmd
 	if o.entrypoint != nil {
 		c.Entrypoint = o.entrypoint
@@ -269,33 +264,10 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 	}
 	var id specs.User
 	if c.User != "" {
-		f, err := os.Open(archive)
-		if err != nil {
-			return nil, err
+		if accounts.Error != "" {
+			return nil, errors.New(accounts.Error)
 		}
-		defer f.Close()
-		account := map[string][]byte{}
-		tr := tar.NewReader(f)
-		for len(account) < 2 {
-			h, err := tr.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			name := path.Clean(h.Name)
-			if (name == "etc/passwd" || name == "etc/group") && h.Typeflag == tar.TypeReg {
-				if h.Size > 16<<20 {
-					return nil, fmt.Errorf("image %s is too large", h.Name)
-				}
-				account[name], err = io.ReadAll(tr)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(account["etc/passwd"]), bytes.NewReader(account["etc/group"]))
+		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(accounts.Passwd), bytes.NewReader(accounts.Group))
 		if err != nil {
 			return nil, fmt.Errorf("image user %q: %w", c.User, err)
 		}

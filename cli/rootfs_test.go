@@ -3,8 +3,10 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,85 +16,169 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/compression"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
-// A flattened image is written once and reused, and only the ones used last
-// are kept.
-func TestFlatRootfs(t *testing.T) {
-	state := t.TempDir()
-	img, err := random.Image(1024, 2)
+// The guest gets the image's files with the layers merged, and the host
+// keeps the accounts of the upper layer that has them.
+func TestStreamRootfs(t *testing.T) {
+	lower := testLayer(t, []tarEntry{
+		{tar.Header{Name: "etc/", Typeflag: tar.TypeDir, Mode: 0755}, nil},
+		{tar.Header{Name: "etc/passwd"}, []byte("root:x:0:0::/root:/bin/sh\n")},
+		{tar.Header{Name: "etc/group"}, []byte("root:x:0:\n")},
+		{tar.Header{Name: "gone"}, []byte("removed")},
+	})
+	// Not every layer is gzip's.
+	upper, err := tarball.LayerFromOpener(testLayerOpener(t, []tarEntry{
+		{tar.Header{Name: "etc/passwd"}, []byte("root:x:0:0::/root:/bin/sh\napp:x:1000:1000::/app:/bin/sh\n")},
+		{tar.Header{Name: ".wh.gone"}, nil},
+	}), tarball.WithCompression(compression.ZStd))
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, err := flatRootfs(state, img)
+	img, err := mutate.AppendLayers(empty.Image, lower, upper)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Size() == 0 {
-		t.Fatalf("flattened image: %v", err)
-	}
-	// A second run finds the file as the first one left it.
-	if err := os.WriteFile(path, []byte("kept"), 0600); err != nil {
+	var b bytes.Buffer
+	accounts, err := streamRootfs(&b, img)
+	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := flatRootfs(state, img)
-	if err != nil || again != path {
-		t.Fatalf("second run: %q, %v", again, err)
+	if string(accounts.Passwd) != "root:x:0:0::/root:/bin/sh\napp:x:1000:1000::/app:/bin/sh\n" || string(accounts.Group) != "root:x:0:\n" || accounts.Error != "" {
+		t.Fatalf("accounts: %+v", accounts)
 	}
-	if got, _ := os.ReadFile(path); string(got) != "kept" {
-		t.Fatalf("the image was flattened again: %q", got)
+	var names []string
+	tr := tar.NewReader(&b)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(tr)
+		names = append(names, fmt.Sprintf("%s %d", h.Name, len(data)))
+	}
+	if got := strings.Join(names, ", "); got != "etc/passwd 56, etc 0, etc/group 10" {
+		t.Fatalf("the stream has %s", got)
+	}
+	// An image that cannot be read is an error, not an empty file system.
+	broken := testLayer(t, nil)
+	if img, err = mutate.AppendLayers(empty.Image, brokenLayer{broken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := streamRootfs(io.Discard, img); err == nil {
+		t.Fatal("streamed an image whose layer cannot be read")
+	}
+}
+
+// A guest gets what is written in order, also what was written before it
+// connected, and a writer learns when it has gone.
+func TestGuestWriter(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer ln.Close()
+	w := newGuestWriter(t.Context(), ln)
+	want := bytes.Repeat([]byte("0123456789abcdef"), 300<<10)
+	for i := 0; i < len(want); i += 1000 {
+		if _, err := w.Write(want[i:min(i+1000, len(want))]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := make(chan []byte)
+	go func() {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			got <- nil
+			return
+		}
+		data, _ := io.ReadAll(c)
+		c.Close()
+		got <- data
+	}()
+	if err := w.Close(); err != nil || w.err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(<-got, want) {
+		t.Fatal("the guest got something else")
 	}
 
-	// The files of older images than the ones kept go, and so does what an
-	// interrupted run left behind, but not what a run may still be writing.
-	// An image was used when any of its files was: its disk, here, for the
-	// first.
-	dir := filepath.Dir(path)
+	w = newGuestWriter(t.Context(), ln)
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	for err == nil {
+		_, err = w.Write(want)
+	}
+	if w.Close() == nil || w.err == nil {
+		t.Fatal("wrote to a guest that has gone")
+	}
+}
+
+// brokenLayer is a layer whose contents cannot be read.
+type brokenLayer struct{ v1.Layer }
+
+func (brokenLayer) Compressed() (io.ReadCloser, error)   { return nil, errors.New("broken") }
+func (brokenLayer) Uncompressed() (io.ReadCloser, error) { return nil, errors.New("broken") }
+
+// Only the disks of the images used last are kept, and an image was used
+// when any of its files was. What an interrupted run left behind goes, but
+// not what a run may still be writing, and so do the flattened images of an
+// older timmy.
+func TestPruneRootfs(t *testing.T) {
+	dir := t.TempDir()
 	old := time.Now().Add(-48 * time.Hour)
 	file := func(i int, suffix string) string { return filepath.Join(dir, fmt.Sprintf("%064d%s", i, suffix)) }
 	for i := range rootfsCacheEntries + 3 {
-		for _, suffix := range []string{".tar", ".img", ".lock"} {
+		for _, suffix := range []string{".img", ".json", ".lock"} {
 			if err := os.WriteFile(file(i, suffix), nil, 0600); err != nil {
 				t.Fatal(err)
 			}
 			used := old.Add(time.Duration(i) * time.Minute)
 			switch {
-			case suffix == ".lock":
+			case suffix != ".img":
 				used = old
-			case i == 0 && suffix == ".img":
+			case i == 0:
 				used = old.Add(time.Hour)
 			}
 			os.Chtimes(file(i, suffix), used, used)
 		}
 	}
 	stale, writing := filepath.Join(dir, ".timmy-stale"), filepath.Join(dir, ".timmy-writing")
-	os.WriteFile(stale, nil, 0600)
-	os.WriteFile(writing, nil, 0600)
+	flat, flattening := file(2, ".tar"), file(3, ".tar")
+	for _, name := range []string{stale, writing, flat, flattening} {
+		os.WriteFile(name, nil, 0600)
+	}
 	os.Chtimes(stale, old, old)
-	if _, err := flatRootfs(state, img); err != nil {
-		t.Fatal(err)
-	}
-	left, _ := filepath.Glob(filepath.Join(dir, "*.tar"))
+	os.Chtimes(flat, old, old)
+	keep := file(1, ".img")
+	pruneRootfs(dir, keep)
+	left, _ := filepath.Glob(filepath.Join(dir, "*.img"))
 	if len(left) != rootfsCacheEntries {
-		t.Fatalf("%d flattened images are kept, want %d", len(left), rootfsCacheEntries)
+		t.Fatalf("%d disks are kept, want %d", len(left), rootfsCacheEntries)
 	}
-	kept := []string{path, writing}
-	for _, suffix := range []string{".tar", ".img", ".lock"} {
-		kept = append(kept, file(0, suffix), file(rootfsCacheEntries+2, suffix))
+	kept := []string{writing, flattening}
+	for _, suffix := range []string{".img", ".json", ".lock"} {
+		kept = append(kept, file(0, suffix), file(1, suffix), file(rootfsCacheEntries+2, suffix))
 	}
 	for _, name := range kept {
 		if _, err := os.Stat(name); err != nil {
 			t.Errorf("removed %s", filepath.Base(name))
 		}
 	}
-	for _, name := range []string{file(1, ".tar"), file(1, ".img"), file(1, ".lock"), stale} {
+	for _, name := range []string{file(2, ".img"), file(2, ".json"), file(2, ".lock"), file(3, ".img"), stale, flat} {
 		if _, err := os.Stat(name); err == nil {
 			t.Errorf("kept %s", filepath.Base(name))
 		}
@@ -101,6 +187,16 @@ func TestFlatRootfs(t *testing.T) {
 
 // testLayer is a layer of the files that tar entries make.
 func testLayer(t *testing.T, entries []tarEntry) v1.Layer {
+	t.Helper()
+	layer, err := tarball.LayerFromOpener(testLayerOpener(t, entries))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return layer
+}
+
+// testLayerOpener opens a tar archive of the files that tar entries make.
+func testLayerOpener(t *testing.T, entries []tarEntry) tarball.Opener {
 	t.Helper()
 	var b bytes.Buffer
 	w := tar.NewWriter(&b)
@@ -123,11 +219,7 @@ func testLayer(t *testing.T, entries []tarEntry) v1.Layer {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b.Bytes())), nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	return layer
+	return func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b.Bytes())), nil }
 }
 
 type tarEntry struct {

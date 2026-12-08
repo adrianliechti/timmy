@@ -85,7 +85,7 @@ func TestRunEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := v1.Config{Env: []string{"PATH=/bin", "MODE=image", "TIMMY_ENV_EMPTY=image", "TIMMY_ENV_MISSING=image", "KEEP=image", "HTTP_PROXY=http://image.example"}}
-	spec, err := containerSpec(c, o, "")
+	spec, err := containerSpec(c, o, imageAccounts{})
 	if err != nil {
 		t.Fatal(err)
 	}

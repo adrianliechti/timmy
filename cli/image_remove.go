@@ -16,9 +16,9 @@ import (
 )
 
 // removeImages removes names from the store, or with all every one. An image
-// that loses its last name is deleted, along with each blob and flattened
-// file system that no remaining image needs. That includes what an earlier
-// build or pull left behind when it moved a tag to a newer image.
+// that loses its last name is deleted, along with each blob and disk that
+// no remaining image needs. That includes what an earlier build or pull left
+// behind when it moved a tag to a newer image.
 //
 // The other images are still removed when one is not found, which with force
 // is no error.
@@ -69,9 +69,9 @@ func (cmd Command) removeImages(ctx context.Context, state string, names []strin
 			return err
 		}
 		freed := sweep(filepath.Join(dir, "blobs"), "", keep)
-		// An image's files to run it: flattened, its disk, and the lock that
-		// the disk is made under.
-		for _, suffix := range []string{".tar", ".img", ".lock"} {
+		// An image's files to run it: its disk, its accounts, the lock that
+		// the disk is made under, and what an older timmy flattened.
+		for _, suffix := range []string{".img", ".json", ".lock", ".tar"} {
 			freed += sweep(filepath.Join(state, "rootfs"), suffix, keep)
 		}
 		for _, d := range removed {

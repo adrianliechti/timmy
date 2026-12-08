@@ -146,7 +146,7 @@ func TestRunMountsAndHosts(t *testing.T) {
 	if !slices.Equal(o.volumes, []volume{{source: bind, target: "/src", readonly: true}, {source: "data", target: "/data", named: true}}) {
 		t.Fatalf("volumes: %+v", o.volumes)
 	}
-	spec, err := containerSpec(v1.Config{}, o, "")
+	spec, err := containerSpec(v1.Config{}, o, imageAccounts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestRunMountsAndHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec, err = containerSpec(v1.Config{}, o, ""); err != nil || spec.Root.Readonly || spec.Hostname != "timmy" || spec.Process.Args[0] != "sh" {
+	if spec, err = containerSpec(v1.Config{}, o, imageAccounts{}); err != nil || spec.Root.Readonly || spec.Hostname != "timmy" || spec.Process.Args[0] != "sh" {
 		t.Fatalf("default spec: %+v, %v", spec, err)
 	}
 	if !slices.Equal(o.hosts, []string{roomette.GuestIP + " timmy"}) {
@@ -188,7 +188,7 @@ func TestRunMountsAndHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec, err = containerSpec(image, o, ""); err != nil {
+	if spec, err = containerSpec(image, o, imageAccounts{}); err != nil {
 		t.Fatal(err)
 	}
 	var copies []string
@@ -206,7 +206,7 @@ func TestRunMountsAndHosts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := containerSpec(v1.Config{}, o, ""); err == nil {
+		if _, err := containerSpec(v1.Config{}, o, imageAccounts{}); err == nil {
 			t.Errorf("init under %v", args)
 		}
 	}
