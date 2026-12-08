@@ -226,7 +226,9 @@ func (b *buildGuest) boot(ctx context.Context, run *builderRun, ready func(net.C
 		return err
 	}
 	defer console.Close()
-	cfg := roomette.Config{Kernel: kernel, Console: console, Disks: disks, Sockets: run.sockets}
+	// The builder has the size of timmy build's.
+	size := buildSize()
+	cfg := roomette.Config{Kernel: kernel, Console: console, Disks: disks, Sockets: run.sockets, CPUs: size.cpus, Memory: size.memory}
 	cfg.Certificates, _ = roomette.HostCertificates()
 	ln, err := run.sockets.Listen(0)
 	if err != nil {
@@ -240,7 +242,7 @@ func (b *buildGuest) boot(ctx context.Context, run *builderRun, ready func(net.C
 		}
 	}()
 	args := append([]string{"env"}, roomette.Proxies(os.Environ())...)
-	args = append(args, "TIMMY_CPUS=1", "TIMMY_PLATFORMS="+builderPlatforms(), "/bin/sh", "/run/kw-lower/timmy-worker", "serve")
+	args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", cfg.CPUs), "TIMMY_PLATFORMS="+builderPlatforms(), "/bin/sh", "/run/kw-lower/timmy-worker", "serve")
 	quoted := make([]string, len(args))
 	for i, arg := range args {
 		quoted[i] = shQuote(arg)
