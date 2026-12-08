@@ -21,6 +21,8 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/klauspost/compress/gzip"
+	"github.com/moby/sys/user"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
 //go:embed rootfs.sh
@@ -39,6 +41,27 @@ type imageAccounts struct {
 	Group  []byte `json:"group,omitempty"`
 	// Error is why one of them is missing although the image has it.
 	Error string `json:"error,omitempty"`
+}
+
+// user returns who name is in the image: a user or UID, optionally
+// followed by :GROUP or :GID. Without a name it is root.
+func (accounts imageAccounts) user(name string) (specs.User, error) {
+	var id specs.User
+	if name == "" {
+		return id, nil
+	}
+	if accounts.Error != "" {
+		return id, errors.New(accounts.Error)
+	}
+	u, err := user.GetExecUser(name, nil, bytes.NewReader(accounts.Passwd), bytes.NewReader(accounts.Group))
+	if err != nil {
+		return id, fmt.Errorf("image user %q: %w", name, err)
+	}
+	id.UID, id.GID = uint32(u.Uid), uint32(u.Gid)
+	for _, g := range u.Sgids {
+		id.AdditionalGids = append(id.AdditionalGids, uint32(g))
+	}
+	return id, nil
 }
 
 // accountFileMax is the size of the largest /etc/passwd or /etc/group that
@@ -340,33 +363,84 @@ func (l gzipLayer) Uncompressed() (io.ReadCloser, error) {
 	}{zr, rc}, nil
 }
 
+// keptRootfs is rootfsDisk for a container that keeps its root file system
+// in dir, as one of the daemon's does: dir holds a link to the image's disk
+// and its accounts, as the container's delta needs that disk for as long as
+// it lives, whether or not the disk stays in the cache.
+func (cmd Command) keptRootfs(ctx context.Context, state string, img v1.Image, dir, tmp string) (string, imageAccounts, error) {
+	var accounts imageAccounts
+	digest, err := img.Digest()
+	if err != nil {
+		return "", accounts, err
+	}
+	// The accounts are written after the link: the disk is there once they
+	// are.
+	base := filepath.Join(dir, digest.Hex)
+	if data, err := os.ReadFile(base + ".json"); err == nil && json.Unmarshal(data, &accounts) == nil {
+		if _, err := os.Stat(base + ".img"); err == nil {
+			return base + ".img", accounts, nil
+		}
+	}
+	path, accounts, err := cmd.rootfsDisk(ctx, state, img, tmp)
+	if err != nil {
+		return "", accounts, err
+	}
+	if err = os.Remove(base + ".img"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", accounts, err
+	}
+	if err = os.Link(path, base+".img"); err != nil {
+		return "", accounts, fmt.Errorf("keep the image's disk: %w", err)
+	}
+	err = writeAtomic(base+".json", func(w io.Writer) error { return json.NewEncoder(w).Encode(accounts) })
+	return base + ".img", accounts, err
+}
+
 // rootfsOverlay is the disk of a container's root file system: an overlay
-// of the image's disk at path, with what the container changes in delta, a
-// new file. close closes both files.
-func rootfsOverlay(path, delta string) (disk roomette.Disk, close func(), err error) {
+// of the image's disk at path, with what the container changes in delta.
+// Without keep, delta is new, and the container's changes go when it
+// stops. With keep, they stay in delta, which holds those of its earlier
+// runs. close closes both files.
+func rootfsOverlay(path, delta string, keep bool) (disk roomette.Disk, close func(), err error) {
 	image, err := os.Open(path)
 	if err != nil {
 		return disk, nil, err
 	}
-	f, err := os.Create(delta)
+	flag := os.O_RDWR | os.O_CREATE
+	if !keep {
+		flag |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(delta, flag, 0600)
 	if err != nil {
 		image.Close()
 		return disk, nil, err
 	}
 	close = func() { f.Close(); image.Close() }
 	info, err := image.Stat()
+	var kept os.FileInfo
+	if err == nil {
+		kept, err = f.Stat()
+	}
 	if err != nil {
 		close()
 		return disk, nil, err
 	}
 	// The ID is the image's digest, and the version of its disk's layout.
 	base := roomette.OverlayBase{Image: image, Size: info.Size(), ID: "timmy rootfs 1 " + filepath.Base(path)}
-	overlay, err := roomette.NewOverlay(f, base, info.Size())
+	var overlay *roomette.Overlay
+	if kept.Size() > 0 {
+		overlay, err = roomette.OpenOverlay(f, base)
+	} else {
+		overlay, err = roomette.NewOverlay(f, base, info.Size())
+	}
 	if err != nil {
 		close()
 		return disk, nil, err
 	}
-	// The container's changes go when it stops: a flush need not wait for
-	// the drive.
-	return roomette.Disk{Overlay: overlay, Sync: roomette.SyncNone}, close, nil
+	// A flush of a container that is not kept need not wait for the drive.
+	// One that is kept is as safe as the guest's own data disk.
+	sync := roomette.SyncNone
+	if keep {
+		sync = roomette.SyncOrdered
+	}
+	return roomette.Disk{Overlay: overlay, Sync: sync}, close, nil
 }

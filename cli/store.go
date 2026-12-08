@@ -2,6 +2,7 @@ package cli
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -152,6 +153,13 @@ func saveLayout(ctx context.Context, dir, result string, incoming []v1.Descripto
 		}
 	}
 	for _, next := range incoming {
+		if next.MediaType.IsImage() {
+			// BuildKit gives an image of one platform the platform of its
+			// own machine, which need not be the image's.
+			if p, err := manifestPlatform(dir, next); err == nil {
+				next.Platform = p
+			}
+		}
 		current.Manifests = slices.DeleteFunc(current.Manifests, func(old v1.Descriptor) bool {
 			return old.Annotations[imageName] == next.Annotations[imageName] &&
 				(next.Annotations[imageName] != "" || old.Digest == next.Digest)
@@ -168,6 +176,32 @@ func saveLayout(ctx context.Context, dir, result string, incoming []v1.Descripto
 		return nil, err
 	}
 	return layout.ImageIndexFromPath(dir)
+}
+
+// manifestPlatform is the platform of an image's manifest in the store,
+// as its config says.
+func manifestPlatform(dir string, d v1.Descriptor) (*v1.Platform, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(blobName(d.Digest))))
+	if err != nil {
+		return nil, err
+	}
+	m, err := v1.ParseManifest(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filepath.Join(dir, filepath.FromSlash(blobName(m.Config.Digest))))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	config, err := v1.ParseConfigFile(f)
+	if err != nil {
+		return nil, err
+	}
+	if config.OS == "" || config.Architecture == "" {
+		return d.Platform, nil
+	}
+	return &v1.Platform{OS: config.OS, Architecture: config.Architecture, Variant: config.Variant, OSVersion: config.OSVersion}, nil
 }
 
 func writeCatalog(dir string, catalog *v1.IndexManifest) error {
@@ -217,7 +251,12 @@ func (cmd Command) buildImage(ctx context.Context, b buildOptions) error {
 		return err
 	}
 	if !locked {
-		return fmt.Errorf("another operation is using %s", state)
+		// Another build has the cache, or the builder of timmy daemon,
+		// which ends two minutes after its last build.
+		fmt.Fprintln(cmd.Stderr, "Waiting for another build of timmy to end")
+		if _, err := lock.TryLockContext(ctx, 250*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	defer lock.Close()
 	b.Result, err = os.MkdirTemp(state, ".build-")

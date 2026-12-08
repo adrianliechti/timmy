@@ -278,7 +278,7 @@ func (cmd Command) pullImage(ctx context.Context, state, image string, platforms
 	if err != nil {
 		return nil, err
 	}
-	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(cmd.registryKeychain()))
 	if err != nil {
 		return nil, err
 	}
@@ -380,6 +380,15 @@ func remotePlatform(desc *remote.Descriptor, platforms []v1.Platform) (v1.Platfo
 		}
 	}
 	return platforms[0], nil
+}
+
+// registryKeychain is where the command finds the credentials of a registry:
+// Docker's, unless it was given others.
+func (cmd Command) registryKeychain() authn.Keychain {
+	if cmd.keychain != nil {
+		return cmd.keychain
+	}
+	return authn.DefaultKeychain
 }
 
 // familiarImage shortens a stored reference for display, for example

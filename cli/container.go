@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	_ "embed"
@@ -27,7 +26,6 @@ import (
 	"github.com/adrianliechti/timmy/internal/share"
 	"github.com/gofrs/flock"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/moby/sys/user"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -59,7 +57,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	// service of compose run comes with its part in its project's network,
 	// which has its ports already and outlasts its restarts.
 	netw := o.network
-	if netw == nil {
+	if netw == nil && !o.offline {
 		if netw, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
 			return err
 		}
@@ -97,8 +95,16 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	// The container starts from the image's disk, and writes to a delta of
-	// its own over it.
-	image, accounts, err := cmd.rootfsDisk(ctx, state, img, tmp)
+	// its own over it. A container of the daemon keeps its delta, and a
+	// link to the image's disk, in a directory of its own.
+	dir := cmp.Or(o.dir, tmp)
+	var image string
+	var accounts imageAccounts
+	if o.dir != "" {
+		image, accounts, err = cmd.keptRootfs(ctx, state, img, o.dir, tmp)
+	} else {
+		image, accounts, err = cmd.rootfsDisk(ctx, state, img, tmp)
+	}
 	if err != nil {
 		return err
 	}
@@ -106,7 +112,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
-	root, closeRoot, err := rootfsOverlay(image, filepath.Join(tmp, "rootfs.delta"))
+	root, closeRoot, err := rootfsOverlay(image, filepath.Join(dir, "rootfs.delta"), o.dir != "")
 	if err != nil {
 		return err
 	}
@@ -146,6 +152,11 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	files := initFiles()
 	var setup strings.Builder
+	if o.offline {
+		// A guest without a network has no servers of names either, but
+		// the container has the file, as in Docker.
+		setup.WriteString("[ -e /etc/resolv.conf ] || : >/etc/resolv.conf\n")
+	}
 	if len(o.hosts) > 0 {
 		files["timmy-hosts"] = []byte(strings.Join(o.hosts, "\n") + "\n")
 		setup.WriteString("cat /run/kw-lower/timmy-hosts >>/etc/hosts\n")
@@ -161,12 +172,16 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
 		return err
 	}
+	if o.attach != nil {
+		o.attach(&services, spec, accounts)
+	}
 	data, err := json.Marshal(spec)
 	if err != nil {
 		return err
 	}
 	files["timmy-spec"] = data
 	files["timmy-container"] = []byte("set -eu\n" + setup.String() + containerScript)
+	files["timmy-exec"] = []byte(execScript)
 	// The script runs with its streams to the host open, as the file
 	// descriptors that it uses them by.
 	files["timmy-job"] = []byte("exec kwbox vsock open " + strings.Join(services.streams, " ") + " -- /bin/bash /run/kw-lower/timmy-container\n")
@@ -266,19 +281,9 @@ func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Sp
 	if o.user != "" {
 		c.User = o.user
 	}
-	var id specs.User
-	if c.User != "" {
-		if accounts.Error != "" {
-			return nil, errors.New(accounts.Error)
-		}
-		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(accounts.Passwd), bytes.NewReader(accounts.Group))
-		if err != nil {
-			return nil, fmt.Errorf("image user %q: %w", c.User, err)
-		}
-		id.UID, id.GID = uint32(u.Uid), uint32(u.Gid)
-		for _, g := range u.Sgids {
-			id.AdditionalGids = append(id.AdditionalGids, uint32(g))
-		}
+	id, err := accounts.user(c.User)
+	if err != nil {
+		return nil, err
 	}
 	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"}
 	capabilities := &specs.LinuxCapabilities{Bounding: caps}
@@ -395,6 +400,7 @@ type guestServices struct {
 	// when the container's process exists until it has exited.
 	mu      sync.Mutex
 	control net.Conn
+	execs   int // The processes that the host had run beside the container's.
 }
 
 // requestStop has the guest send signal to the container's process. It

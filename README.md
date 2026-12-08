@@ -176,6 +176,48 @@ A service's guest has the CPUs and the memory of its `cpus` and `mem_limit`, or 
 
 Named volumes are [volumes](#volumes) named after the project and the volume, such as `myapp_data`. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
 
+## Docker API
+
+`timmy daemon` serves the Docker Engine API, so that `docker`, `docker compose`, Testcontainers and other clients of Docker run their containers with timmy. It runs in the foreground and listens on `docker.sock` in the storage directory, or on Windows on the named pipe `//./pipe/timmy`. Only you can open either.
+
+```sh
+timmy daemon
+export DOCKER_HOST=unix://$HOME/.timmy/docker.sock
+docker run --rm -it alpine
+docker compose up --build --wait
+```
+
+A context of its own keeps `DOCKER_HOST` as it is: `docker context create timmy --docker host=unix://$HOME/.timmy/docker.sock` and `docker context use timmy`. `--host` listens elsewhere: `unix://PATH`, `npipe:////./pipe/NAME`, or `tcp://127.0.0.1:PORT`, which has neither TLS nor a login, so whoever reaches it runs containers with your files. The daemon speaks version 1.47 of the API, and clients of version 1.24 and later talk to it.
+
+Press Ctrl-C to stop the daemon. Each container that runs gets its stop signal and its stop timeout, by default ten seconds, to exit. Containers, with their files and logs, networks and volumes stay for the next daemon, which starts again the containers whose restart policy is `always`, or `unless-stopped` where they were not stopped.
+
+Each container runs in a guest of its own, as one of `timmy run` does, and the guests run in the daemon's process. A container starts from its image's disk and keeps what it changes in a copy-on-write layer of its own below `containers` in the storage directory, with its log beside it: when it runs again, also with the next daemon, it has the files that it changed. A link to the image's disk beside them keeps that disk until the container is removed. `docker exec` and health checks run processes in the container's guest, beside its own. `--cpus` and `--memory`, and in Compose `cpus`, `mem_limit` and `deploy.resources.limits`, are its guest's CPUs and memory, as with `timmy run`: by default 1 CPU and 2 GiB, where a fraction of a CPU counts as a whole one. Images are timmy's: `docker pull`, `docker images` and `timmy image list` see the same ones, and the volumes are those of `timmy volume`.
+
+A network is one as a project of `timmy compose run` has: the containers on it reach each other by name, by alias and by their short ID, on any port, and the host reaches them through the ports that they publish. `bridge`, the default, is such a network, `host` shares the host's `localhost` as `timmy run` does, and `none` has no network at all.
+
+`docker build` and the builds of `docker compose` run BuildKit in a guest of its own, of the size and with the cache of `timmy build`'s. It starts with the first build and stops two minutes after the last one, and `timmy build` with the same storage directory waits for it to stop. The image goes to timmy's images, and with `--push` the daemon pushes it from there with your credentials of `docker login`, also to a registry on the host's `localhost`.
+
+These work with `docker` 29 and `docker compose` 5:
+
+- `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `wait`, `attach`, `logs`, `exec`, `ps` and its filters, `inspect`, `top`, `port`, `rename`, `cp`, `update` of the restart policy, CPUs and memory, and `container prune`. `run` with `-i`, `-t`, `-d`, `--rm`, `-e`, `-w`, `-u`, `--entrypoint`, `--name`, `--hostname`, `--add-host`, `-p`, `-P`, `-v`, `--mount`, `--tmpfs`, `--read-only`, `--init`, `--cpus`, `--memory`, `--restart`, `--stop-signal`, `--stop-timeout`, `--health-cmd` and the other options of health checks, `--network`, `--network-alias` and `--platform`.
+- `pull`, `push`, `login`, `images`, `image inspect`, `history`, `tag`, `rmi`, `image prune`, `save`, `load`, `build` and `buildx build` with `--push`, `--output` and `--platform`.
+- `volume` and `network` with `create`, `ls`, `inspect`, `rm` and `prune`, and `network connect` and `disconnect`.
+- `version`, `info`, `events`, `system df` and `context`.
+- `compose up` with `-d`, `--build` and `--wait`, `depends_on` with `service_healthy`, and `compose down`, `ps`, `logs`, `exec`, `run`, `stop`, `start`, `restart` and `build`.
+- Testcontainers for Go, with `TESTCONTAINERS_RYUK_DISABLED=true`, and `devcontainer up` and `exec` of the Dev Containers CLI.
+
+What differs from Docker:
+
+- A container is on one network: of those it has, the one of highest `gw_priority`, then one other than `bridge`, then the first by name. A container that runs is neither connected to a network nor disconnected from one.
+- Containers share nothing but networks and volumes: `--network container:NAME` is refused, and `--pid`, `--ipc`, `--device`, `--privileged` and `--cap-add` are ignored. A Unix socket of the host, such as the daemon's own, cannot be mounted into a container, so Testcontainers' Ryuk does not start.
+- `pause`, `unpause`, `commit`, `export`, `import`, `diff`, `search`, plugins and swarm mode, with its services, stacks, secrets and configs, are not supported.
+- A build's `FROM` images come from their registries: an image that is only among timmy's images, built or loaded, is not a base for another build. The legacy builder, `DOCKER_BUILDKIT=0`, is not supported, and `builder prune` frees nothing.
+- `docker cp` with a container that does not run starts a guest of its own for each request, which takes about a quarter of a second, and a start of the container waits for it. That guest has the container's files, but not its volumes.
+- `docker stats` reports the CPUs and the memory of the guest, and no usage. The process IDs of `top` are those in the guest.
+- On Windows the daemon listens on its named pipe, which no Docker client has been tried with yet.
+- Logs have one driver, timmy's: a file of up to 16 MB, or the `max-size` of `--log-opt`, and the one before it. Other drivers and options are ignored. Events are kept in memory, the last thousand.
+- Volumes have no drivers or options, and networks no subnets or drivers of their own.
+
 ## Development
 
 Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pulls OCI images, BuildKit builds them, and `crun` starts their processes. Roomette’s kernel picks the guest CPU from each program’s ELF header, so `linux/arm64` and `linux/amd64` images run on its AArch64 and x86-64 CPUs without an emulator in the guest. x86-64 programs run up to the x86-64-v3 level (AVX2), and on a host whose processor has AVX-512 up to x86-64-v4. arm64 programs may use SVE.

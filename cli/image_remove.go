@@ -68,12 +68,7 @@ func (cmd Command) removeImages(ctx context.Context, state string, names []strin
 		if err := writeCatalog(dir, catalog); err != nil {
 			return err
 		}
-		freed := sweep(filepath.Join(dir, "blobs"), "", keep)
-		// An image's files to run it: its disk, its accounts, the lock that
-		// the disk is made under, and what an older timmy flattened.
-		for _, suffix := range []string{".img", ".json", ".lock", ".tar"} {
-			freed += sweep(filepath.Join(state, "rootfs"), suffix, keep)
-		}
+		freed := sweep(filepath.Join(dir, "blobs"), "", keep) + sweepRootfs(state, keep)
 		for _, d := range removed {
 			fmt.Fprintln(cmd.Stdout, familiarImage(cmp.Or(d.Annotations[imageName], d.Digest.String())))
 		}
@@ -120,6 +115,16 @@ func removalTargets(entries []v1.Descriptor, raw string) ([]v1.Descriptor, error
 		return nil, fmt.Errorf("%w: %s", errNoImage, raw)
 	}
 	return found, nil
+}
+
+// sweepRootfs removes the files to run the images that are not in keep: the
+// disk of each, its accounts, the lock that the disk is made under, and what
+// an older timmy flattened. It returns the space that they took.
+func sweepRootfs(state string, keep map[v1.Hash]bool) (freed int64) {
+	for _, suffix := range []string{".img", ".json", ".lock", ".tar"} {
+		freed += sweep(filepath.Join(state, "rootfs"), suffix, keep)
+	}
+	return freed
 }
 
 // sweep removes the files below dir that are named by a digest, plus suffix,

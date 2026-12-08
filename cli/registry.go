@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -47,7 +46,7 @@ func (cmd Command) pushTags(ctx context.Context, artifact remote.Taggable, diges
 			return err
 		}
 		fmt.Fprintln(cmd.Stderr, "Pushing", tag)
-		if err := remote.Push(ref, artifact, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain)); err != nil {
+		if err := remote.Push(ref, artifact, remote.WithContext(ctx), remote.WithAuthFromKeychain(cmd.registryKeychain())); err != nil {
 			return fmt.Errorf("push %s: %w", tag, err)
 		}
 		fmt.Fprintf(cmd.Stdout, "%s@%s\n", ref.Context().Name(), digest)
