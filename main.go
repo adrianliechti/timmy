@@ -23,7 +23,6 @@ func main() {
 	// The first signal asks the command to end, which for the services of a
 	// project means stopping them. A second one ends the process at once.
 	context.AfterFunc(ctx, stop)
-	cli.QuietLogs()
 	err := (cli.Command{Version: version}).Run(ctx, os.Args[1:])
 	interrupted := ctx.Err() != nil
 	stop()

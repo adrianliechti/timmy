@@ -15,7 +15,6 @@ import (
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/distribution/reference"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 )
 
@@ -37,7 +36,6 @@ Options:
 type composeSource struct {
 	files, envFiles, profiles []string
 	name, dir                 string
-	warnings                  io.Writer // For what the loader has to say about the files.
 }
 
 func (cmd Command) compose(ctx context.Context, args []string) error {
@@ -46,7 +44,7 @@ func (cmd Command) compose(ctx context.Context, args []string) error {
 	f.SetOutput(cmd.Stdout)
 	// What follows the command belongs to it.
 	f.SetInterspersed(false)
-	source := composeSource{warnings: cmd.Stderr}
+	var source composeSource
 	f.StringArrayVarP(&source.files, "file", "f", nil, "Compose file (repeatable, default compose.yaml in this or a parent directory)")
 	f.StringVarP(&source.name, "project-name", "p", "", "Project name (default the name of the directory)")
 	f.StringVar(&source.dir, "project-directory", "", "Directory that relative paths start from (default that of the Compose file)")
@@ -113,13 +111,6 @@ func (s composeSource) load(ctx context.Context, services []string, dependencies
 	)
 	if err != nil {
 		return nil, err
-	}
-	// The loader warns through the standard logger, for example of a variable
-	// that is not set. QuietLogs silences that logger for the virtual network,
-	// which is not running yet.
-	if s.warnings != nil {
-		defer logrus.SetOutput(logrus.StandardLogger().Out)
-		logrus.SetOutput(s.warnings)
 	}
 	project, err := options.LoadProject(ctx)
 	if err != nil || len(services) == 0 {

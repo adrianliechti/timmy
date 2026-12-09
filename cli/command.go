@@ -9,15 +9,8 @@ import (
 	"os"
 
 	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 )
-
-// QuietLogs discards output from the process-wide standard Logrus logger
-// used by the virtual network. Embedding applications can opt in at startup.
-func QuietLogs() {
-	logrus.SetOutput(io.Discard)
-}
 
 // Command runs the subcommands in the caller's process.
 // Its zero value uses the name "timmy" and the process's standard streams.
