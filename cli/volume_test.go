@@ -384,7 +384,7 @@ func TestFillVolume(t *testing.T) {
 		}{strings.NewReader(reply), &answer}
 		err = receiveVolumeFill(guest, filepath.Join(dir, name), func(name string, uid, gid int) {
 			owners[name] = fmt.Sprintf("%d:%d", uid, gid)
-		})
+		}, nil)
 		if err == nil && answer.String() != "OK\n" {
 			t.Fatalf("answered %q", &answer)
 		}

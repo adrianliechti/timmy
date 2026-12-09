@@ -271,3 +271,55 @@ func TestFileOwnerKept(t *testing.T) {
 		s.Close()
 	}
 }
+
+// A mode that the share gives a file, the top's too, is the guest's on
+// every host and outlasts the share: on Windows, whose files only say
+// whether they may be written, the share keeps the rest. A volume filled
+// from an image keeps the image's modes so, and its scripts run.
+func TestChmod(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"bin/script", "data"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modes := map[string]fs.FileMode{".": 0o750, "bin": 0o711, "bin/script": 0o755, "data": 0o640}
+	s, err := Open(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range modes {
+		if err := s.Chmod(name, mode); err != nil {
+			t.Fatalf("chmod %s: %v", name, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Open(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	for name, mode := range modes {
+		if a, err := again.FS.Stat(name); err != nil || a.Mode&0o7777 != uint32(mode) {
+			t.Errorf("%s: mode %o, %v; want %o", name, a.Mode&0o7777, err, mode)
+		}
+	}
+
+	file := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	single, err := Open(file, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer single.Close()
+	if err := single.Chmod("file", 0o644); err == nil {
+		t.Error("a file's share took a mode")
+	}
+}

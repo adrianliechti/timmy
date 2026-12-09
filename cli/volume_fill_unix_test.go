@@ -75,7 +75,7 @@ func TestFillVolumeScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		guest.Close()
-		err = receiveVolumeFill(c, vol, func(string, int, int) {})
+		err = receiveVolumeFill(c, vol, func(string, int, int) {}, nil)
 		c.Close()
 		if waitErr := cmd.Wait(); err == nil && waitErr != nil {
 			t.Fatalf("fill_volume %s: %v\n%s", target, waitErr, &stderr)
