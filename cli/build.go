@@ -21,9 +21,12 @@ type job struct {
 	Ignore     *[]byte
 	Build      []string
 	LegacyTag  string
-	Disk       string
-	Result     string
-	Size       guestSize // The builder's CPUs and memory, where not the default.
+	// NoHostCertificates keeps the host's certificate authorities out of
+	// RUN steps. BuildKit trusts them still.
+	NoHostCertificates bool
+	Disk               string
+	Result             string
+	Size               guestSize // The builder's CPUs and memory, where not the default.
 }
 
 type buildOptions struct {
@@ -62,6 +65,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
 	noCache := f.Bool("no-cache", false, "Build without cached layers")
 	pull := f.Bool("pull", false, "Resolve base images from the registry")
+	f.BoolVar(&b.NoHostCertificates, "no-host-certificates", false, "Keep the host's certificate authorities out of RUN steps")
 	f.BoolVar(&b.push, "push", false, "Push every supplied tag after a successful build")
 	// For scripts written for docker buildx. Its one value is the default.
 	_ = f.MarkHidden("builder")

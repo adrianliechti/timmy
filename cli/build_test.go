@@ -32,12 +32,12 @@ func TestBuildOptions(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("MESSAGE", "value with spaces")
 	b, err := parseBuild([]string{dir, "-f-", "-t", "myimage", "-t", "example.org/team/myimage:v2",
-		"--build-arg", "MESSAGE", "--target", "app", "--push", "--platform", "linux/amd64,linux/arm64"},
+		"--build-arg", "MESSAGE", "--target", "app", "--push", "--platform", "linux/amd64,linux/arm64", "--no-host-certificates"},
 		strings.NewReader("FROM scratch"), io.Discard, "timmy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b.Dockerfile) != "FROM scratch" || b.ContextDir != dir || !b.push ||
+	if string(b.Dockerfile) != "FROM scratch" || b.ContextDir != dir || !b.push || !b.NoHostCertificates ||
 		!slices.Equal(b.tags, []string{"docker.io/library/myimage:latest", "example.org/team/myimage:v2"}) ||
 		!slices.Contains(b.Build, "build-arg:MESSAGE=value with spaces") || !slices.Contains(b.Build, "platform=linux/amd64,linux/arm64") {
 		t.Fatalf("unexpected build: %+v", b)

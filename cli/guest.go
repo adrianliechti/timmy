@@ -23,6 +23,13 @@ import (
 //go:embed worker.sh
 var workerScript string
 
+//go:embed runtime.sh
+var runtimeScript []byte
+
+// hostCertificates are the certificate authorities that the host trusts.
+// Tests replace it.
+var hostCertificates = roomette.HostCertificates
+
 //go:embed guest-init.sh
 var guestInit []byte
 
@@ -43,7 +50,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	cfg := roomette.Config{Kernel: kernel, Console: cmd.Stderr, CPUs: size.cpus, Memory: size.memory}
 	// BuildKit trusts the host's certificate authorities too, such as a
 	// company's, when it pulls images and fetches files.
-	cfg.Certificates, _ = roomette.HostCertificates()
+	cfg.Certificates, _ = hostCertificates()
 	if j.Build != nil {
 		if err = prepareCacheDisk(j.Disk, tmp, kernel); err != nil {
 			return err
@@ -82,12 +89,17 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		// runs as many steps at once as the guest has CPUs.
 		args := append([]string{"env"}, roomette.Proxies(os.Environ())...)
 		args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", cfg.CPUs), "TIMMY_PLATFORMS="+builderPlatforms())
+		// RUN steps trust the host's certificate authorities too, unless
+		// the build keeps them out.
+		if !j.NoHostCertificates {
+			args = append(args, "TIMMY_RUN_CERTIFICATES=1")
+		}
 		args = append(append(args, "/bin/sh", "/run/kw-lower/timmy-worker"), j.Build...)
 		quoted := make([]string, len(args))
 		for i, arg := range args {
 			quoted[i] = shQuote(arg)
 		}
-		cfg.InitFiles["timmy-worker"] = []byte(workerScript)
+		addBuilderFiles(cfg.InitFiles)
 		cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	} else {
 		cfg.InitFiles["timmy-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/vdd\n")
@@ -358,6 +370,15 @@ func (disks *guestDisks) open(path string, readonly bool, capacity int64) error 
 	// are still consistent, but the newest writes may be missing.
 	*disks = append(*disks, roomette.Disk{File: f, Size: capacity, ReadOnly: readonly, Sync: roomette.SyncOrdered})
 	return nil
+}
+
+// addBuilderFiles adds to the init files of a guest the scripts that BuildKit's
+// worker needs: the worker itself, and the runtime that it puts between
+// BuildKit and crun. A guest that builds, for timmy build or for timmy
+// daemon, has both.
+func addBuilderFiles(files map[string][]byte) {
+	files["timmy-worker"] = []byte(workerScript)
+	files["timmy-runtime"] = runtimeScript
 }
 
 func initFiles() map[string][]byte {

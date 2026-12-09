@@ -231,7 +231,7 @@ func (b *buildGuest) boot(ctx context.Context, run *builderRun, ready func(net.C
 	// The builder has the size of timmy build's.
 	size := buildSize()
 	cfg := roomette.Config{Kernel: kernel, Console: console, Disks: disks, Sockets: run.sockets, CPUs: size.cpus, Memory: size.memory}
-	cfg.Certificates, _ = roomette.HostCertificates()
+	cfg.Certificates, _ = hostCertificates()
 	ln, err := run.sockets.Listen(0)
 	if err != nil {
 		return err
@@ -244,13 +244,14 @@ func (b *buildGuest) boot(ctx context.Context, run *builderRun, ready func(net.C
 		}
 	}()
 	args := append([]string{"env"}, roomette.Proxies(os.Environ())...)
-	args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", cfg.CPUs), "TIMMY_PLATFORMS="+builderPlatforms(), "/bin/sh", "/run/kw-lower/timmy-worker", "serve")
+	// The steps of a build trust the host's certificate authorities too.
+	args = append(args, fmt.Sprintf("TIMMY_CPUS=%d", cfg.CPUs), "TIMMY_PLATFORMS="+builderPlatforms(), "TIMMY_RUN_CERTIFICATES=1", "/bin/sh", "/run/kw-lower/timmy-worker", "serve")
 	quoted := make([]string, len(args))
 	for i, arg := range args {
 		quoted[i] = shQuote(arg)
 	}
 	cfg.InitFiles = initFiles()
-	cfg.InitFiles["timmy-worker"] = []byte(workerScript)
+	addBuilderFiles(cfg.InitFiles)
 	cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	cfg.InitFiles["timmy-serve"] = []byte(fmt.Sprintf("port=%d\n", ln.Port()))
 	cfg.Network, err = roomette.NewNetwork(context.WithoutCancel(ctx))
