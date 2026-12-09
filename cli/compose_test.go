@@ -812,13 +812,18 @@ secrets:
 		t.Fatalf("%v: stdout %q, stderr %q", err, &stdout, &stderr)
 	}
 	// A file belongs to the user of the container unless the service names
-	// another, and one from the host is as it is there. The other services
-	// print while files does, so its lines are taken from among theirs.
+	// another, and one from the host is as it is there: 0644, or on Windows,
+	// whose chmod only clears the read-only attribute, 0666. The other
+	// services print while files does, so its lines are taken from among
+	// theirs.
+	pem, err := os.Stat(filepath.Join(dir, "key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := `files  | /app.conf 0444 1000:1000 "name=demo\n"
 files  | /etc/app/token 0440 7:1000 "from a variable"
 files  | /run/secrets/key 0444 1000:1000 "it's $HOME"
-files  | /run/secrets/pem 0644 0:0 "from a file\n"
-`
+` + fmt.Sprintf("files  | /run/secrets/pem %04o 0:0 \"from a file\\n\"\n", pem.Mode().Perm())
 	var files strings.Builder
 	for line := range strings.Lines(stdout.String()) {
 		if strings.HasPrefix(line, "files  | ") {

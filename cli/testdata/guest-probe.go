@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
 	"syscall"
@@ -65,14 +66,19 @@ func main() {
 		fmt.Fprint(os.Stderr, " and stderr")
 	case "serve":
 		// The ports are 8042 and 8043, or the two that follow. After
-		// "stay" the server does not end when it has answered.
+		// "stay" the server does not end when it has answered, but when it
+		// is told to: as the container's first process, it gets no signal
+		// it does not handle. A select of nothing would end it at once,
+		// as Go finds that no goroutine is left to wake it.
 		tcp, udp := "8042", "8043"
 		if len(os.Args) >= 4 {
 			tcp, udp = os.Args[2], os.Args[3]
 		}
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
 		serve(tcp, udp)
 		if len(os.Args) == 5 && os.Args[4] == "stay" {
-			select {}
+			<-stop
 		}
 	case "files":
 		// What the container sees of its configs and secrets, none of which

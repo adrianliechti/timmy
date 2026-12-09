@@ -6,9 +6,8 @@ import (
 	"context"
 	"errors"
 	"net"
-	"testing"
 )
 
 func dialPipe(context.Context, string) (net.Conn, error) { return nil, errors.ErrUnsupported }
 
-func checkPipePrivate(*testing.T, string) {}
+func pipePrivate(net.Conn) error { return nil }

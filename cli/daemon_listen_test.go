@@ -111,10 +111,18 @@ func TestListenDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The check opens the pipe as a client would, so it comes while the
-	// listener waits.
-	checkPipePrivate(t, pipe)
-	pingDaemon(t, ln, func(ctx context.Context) (net.Conn, error) { return dialPipe(ctx, pipe) })
+	// The client's handle tells the pipe's DACL: go-winio's listener keeps
+	// its first instance busy, so the pipe has a free one only while the
+	// daemon accepts.
+	pingDaemon(t, ln, func(ctx context.Context) (net.Conn, error) {
+		conn, err := dialPipe(ctx, pipe)
+		if err == nil {
+			if err = pipePrivate(conn); err != nil {
+				conn.Close()
+			}
+		}
+		return conn, err
+	})
 }
 
 // The daemon's default is a socket in the state directory, and on Windows
