@@ -3,7 +3,9 @@
 package share
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -138,6 +140,24 @@ func (s *Share) Own(name string, uid, gid int) {
 	if s.source.dir != nil {
 		s.source.dir.SetOwner(path.Clean(name), virtiofs.Owner{UID: uint32(uid), GID: uint32(gid)})
 	}
+}
+
+// Chmod gives a file of a directory share a mode, as the guest's chmod
+// does: the host file's, and what the host's files do not hold of modes,
+// as on Windows, where they only say whether a file may be written, the
+// share keeps for the guest. name is relative to the directory, with
+// slashes.
+func (s *Share) Chmod(name string, mode fs.FileMode) error {
+	if s.source == nil {
+		return errors.ErrUnsupported
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if s.source.dir == nil {
+		return os.ErrClosed
+	}
+	m := virtiofs.Mode(mode) & 0o7777
+	return s.source.dir.SetAttr(path.Clean(name), nil, virtiofs.SetAttr{Mode: &m})
 }
 
 func (s *Share) Close() error {

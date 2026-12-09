@@ -1,0 +1,201 @@
+# Builds and tests timmy on each system and processor that it runs on, and
+# puts the results side by side: which tests pass where, and which began
+# failing since the last run on main.
+#
+# Most tests run the Docker API, Compose and the commands with stand-ins for
+# the guests. TIMMY_TEST_GUEST=1 also boots the guest from the executable's
+# own image with Roomette, which needs no hypervisor, so a hosted runner runs
+# those too: builds with BuildKit, containers of both processors, volumes,
+# published ports and the host's localhost, a private registry, and
+# containers of timmy daemon's Docker API.
+#
+# It runs for pull requests, each time one changes, for pushes to main, and
+# by hand; not for a change of Markdown or the license alone.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", LICENSE]
+  pull_request:
+    paths-ignore: ["**.md", LICENSE]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # Each system and processor of a release compiles, tests included, on one
+  # runner in a minute: a mistake in a file for one system shows here even
+  # where no runner of that system is free yet.
+  build:
+    name: Build (every system)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::Run gofmt on these files: $unformatted"
+            exit 1
+          fi
+
+      - name: Guest scripts
+        run: |
+          for script in cli/*.sh internal/guest/*.sh scripts/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Vet and build
+        run: |
+          status=0
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            echo "::group::$target"
+            export GOOS=${target%/*} GOARCH=${target#*/}
+            if ! go vet ./... || ! go build -o /dev/null . ; then
+              echo "::error::$target does not build"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status
+
+  test:
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, slug: linux-amd64, runner: ubuntu-24.04 }
+          - { platform: linux/arm64, slug: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: windows/amd64, slug: windows-amd64, runner: windows-2025 }
+          - { platform: macos/arm64, slug: macos-arm64, runner: macos-15 }
+          - { platform: macos/amd64, slug: macos-amd64, runner: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Windows checks text out with CRLF line ends unless told not to: the
+      # tests' expected outputs and the guest's scripts have LF.
+      - name: Keep line ends as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      # Roomette's tool for its own CI, at the version that go.mod pins,
+      # names the host and summarizes go test -json.
+      - name: Host
+        run: go run github.com/adrianliechti/roomette/tools/ci host | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Every step runs whatever the ones before it did, so that a host
+      # where one fails still reports all the others.
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: go build ./...
+
+      - name: Unit tests (no guests)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: go test -short -count=1 ./...
+
+      - name: All tests (guests)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        env:
+          TIMMY_TEST_GUEST: "1"
+        run: |
+          mkdir -p ci-out
+          go test -count=1 -timeout 40m -json ./... | go run github.com/adrianliechti/roomette/tools/ci tee "ci-out/${{ matrix.slug }}.json"
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -s "ci-out/${{ matrix.slug }}.json" ]; then
+            go run github.com/adrianliechti/roomette/tools/ci tests -title "Tests on ${{ matrix.platform }}" -annotate \
+              -summary "$GITHUB_STEP_SUMMARY" "${{ matrix.platform }}=ci-out/${{ matrix.slug }}.json"
+          fi
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: tests-${{ matrix.slug }}
+          path: ci-out/${{ matrix.slug }}.json
+          if-no-files-found: ignore
+
+  # The results of every host side by side, and against the last run on
+  # main: what passes where, and what broke.
+  compatibility:
+    needs: test
+    if: ${{ !cancelled() }}
+    name: Compatibility
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: tests-*
+          path: ci-out/now
+          merge-multiple: true
+
+      - name: Find the last run on main
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=1" \
+            --jq '[.workflow_runs[] | select(.id != ${{ github.run_id }})][0].id // empty' || true)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v7
+        if: steps.main.outputs.run != ''
+        continue-on-error: true
+        with:
+          pattern: tests-*
+          path: ci-out/main
+          merge-multiple: true
+          run-id: ${{ steps.main.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Summary
+        run: |
+          args=()
+          for f in ci-out/now/*.json; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .json)
+            args+=("${name/-//}=$f")
+          done
+          if [ ${#args[@]} = 0 ]; then
+            echo "No host has results." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "## Tests on every host" >> "$GITHUB_STEP_SUMMARY"
+          # Against main, the failures that are new are annotated; the
+          # hosts' own jobs annotate all of theirs.
+          baseline=()
+          if ls ci-out/main/*.json > /dev/null 2>&1; then
+            baseline=(-baseline ci-out/main -annotate)
+            echo "Compared with [the last run on main](https://github.com/$GITHUB_REPOSITORY/actions/runs/${{ steps.main.outputs.run }}): \"before\" is its count." >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          fi
+          go run github.com/adrianliechti/roomette/tools/ci tests -title "" "${baseline[@]}" -summary "$GITHUB_STEP_SUMMARY" "${args[@]}"

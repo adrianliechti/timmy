@@ -542,7 +542,7 @@ func (services *guestServices) fillVolume(state string, v volume, s *share.Share
 	fd := 8 + len(services.fills) - 1
 	_, err = services.start(fd, func(c net.Conn) error {
 		defer lock.Close()
-		if err := receiveVolumeFill(c, filepath.Join(dir, v.source), s.Own); err != nil {
+		if err := receiveVolumeFill(c, filepath.Join(dir, v.source), s.Own, s.Chmod); err != nil {
 			err = fmt.Errorf("fill volume %s: %w", v.source, err)
 			services.cancel(err)
 			return err

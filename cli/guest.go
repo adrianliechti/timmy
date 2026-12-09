@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/adrianliechti/roomette"
@@ -116,7 +117,12 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	if err = roomette.Run(ctx, cfg); err != nil {
 		return err
 	}
+	// The guest's writes may have moved the file's offset: on Windows a
+	// write at an offset of a synchronous handle moves it too.
 	out := disks[3].File
+	if _, err = out.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	if j.Build == nil {
 		_, err = io.Copy(stdout, out)
 		return err
@@ -241,6 +247,7 @@ func writeContext(ctx context.Context, j job, dst io.Writer, work string) error 
 			return err
 		}
 		h.Name = filepath.ToSlash(rel)
+		h.Mode = contextMode(h.Mode)
 		if err = tw.WriteHeader(h); err != nil {
 			return err
 		}
@@ -259,6 +266,17 @@ func writeContext(ctx context.Context, j job, dst io.Writer, work string) error 
 		return err
 	}
 	return tw.Close()
+}
+
+// contextMode is the mode that a file of the build context has in the
+// guest. Windows has no execute bit to keep: there files and directories
+// are executable, and only their owner writes them, as Docker's CLI makes
+// them.
+func contextMode(mode int64) int64 {
+	if runtime.GOOS != "windows" {
+		return mode
+	}
+	return mode&0o755 | 0o111
 }
 
 func extractResult(r io.Reader, dir string) error {

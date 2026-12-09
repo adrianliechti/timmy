@@ -224,6 +224,11 @@ func (d *daemon) shutdown() {
 		builder.close()
 	}
 	d.mu.Lock()
+	// The containers' logs close with the daemon, which may not end its
+	// process: Windows removes no file that is open.
+	for _, c := range d.containers {
+		c.output.close()
+	}
 	for _, n := range d.networks {
 		n.close()
 	}

@@ -384,7 +384,7 @@ func TestFillVolume(t *testing.T) {
 		}{strings.NewReader(reply), &answer}
 		err = receiveVolumeFill(guest, filepath.Join(dir, name), func(name string, uid, gid int) {
 			owners[name] = fmt.Sprintf("%d:%d", uid, gid)
-		})
+		}, nil)
 		if err == nil && answer.String() != "OK\n" {
 			t.Fatalf("answered %q", &answer)
 		}
@@ -406,7 +406,9 @@ func TestFillVolume(t *testing.T) {
 	if read("index.html") != "hello" || read("locked/file") != "fixed" || read("same") != "hello" {
 		t.Fatal("files of the image are missing")
 	}
-	if link, err := os.Readlink(filepath.Join(vol, "abs")); err != nil || link != "/etc/passwd" {
+	// Windows keeps a link with its own separators, and the guest reads it
+	// with slashes again.
+	if link, err := os.Readlink(filepath.Join(vol, "abs")); err != nil || filepath.ToSlash(link) != "/etc/passwd" {
 		t.Fatalf("symlink: %q, %v", link, err)
 	}
 	for _, name := range []string{"elsewhere", "null"} {
