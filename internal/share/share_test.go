@@ -2,8 +2,10 @@ package share
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/adrianliechti/roomette/virtiofs"
@@ -196,8 +198,13 @@ func TestOwners(t *testing.T) {
 	if got := owner(later.FS, "data/version"); got != [2]uint32{1000, 100} {
 		t.Fatalf("owner in a later share: %v", got)
 	}
-	// On the host nothing changed hands.
-	if info, err := os.Stat(filepath.Join(dir, "data", "version")); err != nil || info.Mode().Perm() != 0600 {
+	// On the host nothing changed hands. Windows has a read-only attribute
+	// alone, which a file that the user may write lacks.
+	want := fs.FileMode(0600)
+	if runtime.GOOS == "windows" {
+		want = 0666
+	}
+	if info, err := os.Stat(filepath.Join(dir, "data", "version")); err != nil || info.Mode().Perm() != want {
 		t.Fatalf("file on the host: %v, %v", info, err)
 	}
 }
@@ -215,6 +222,11 @@ func TestDirectoryReplaced(t *testing.T) {
 	}
 	defer first.Close()
 	if err := os.Rename(dir, dir+".old"); err != nil {
+		if runtime.GOOS == "windows" {
+			// Windows renames no directory that a program holds open, as
+			// the share does: no other directory takes its name.
+			t.Skipf("Windows keeps the name of a directory that a share holds: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(dir, 0755); err != nil {

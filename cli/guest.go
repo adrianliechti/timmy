@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/adrianliechti/roomette"
@@ -241,6 +242,7 @@ func writeContext(ctx context.Context, j job, dst io.Writer, work string) error 
 			return err
 		}
 		h.Name = filepath.ToSlash(rel)
+		h.Mode = contextMode(h.Mode)
 		if err = tw.WriteHeader(h); err != nil {
 			return err
 		}
@@ -259,6 +261,17 @@ func writeContext(ctx context.Context, j job, dst io.Writer, work string) error 
 		return err
 	}
 	return tw.Close()
+}
+
+// contextMode is the mode that a file of the build context has in the
+// guest. Windows has no execute bit to keep: there files and directories
+// are executable, and only their owner writes them, as Docker's CLI makes
+// them.
+func contextMode(mode int64) int64 {
+	if runtime.GOOS != "windows" {
+		return mode
+	}
+	return mode&0o755 | 0o111
 }
 
 func extractResult(r io.Reader, dir string) error {
