@@ -28,7 +28,9 @@ func checkPipePrivate(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sd, err := windows.GetNamedSecurityInfo(strings.ReplaceAll(path, "/", `\`), windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	// A pipe is named as a file: GetNamedSecurityInfo knows no pipes among
+	// its kernel objects.
+	sd, err := windows.GetNamedSecurityInfo(strings.ReplaceAll(path, "/", `\`), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		t.Fatal(err)
 	}

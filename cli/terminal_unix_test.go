@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/containerd/console"
+	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
 )
 
@@ -14,17 +14,15 @@ import (
 // raw for an interactive container, without echo for a password, and as it
 // was afterwards. A pipe is no terminal.
 func TestUnixTerminal(t *testing.T) {
-	master, path, err := console.NewPty()
+	// Not console.NewPty: on macOS it reads the terminal's name, 128 bytes,
+	// into an int.
+	master, f, err := pty.Open()
 	if err != nil {
 		t.Skipf("no pseudoterminal: %v", err)
 	}
 	defer master.Close()
-	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer f.Close()
-	if err := master.Resize(console.WinSize{Height: 30, Width: 90}); err != nil {
+	if err := pty.Setsize(master, &pty.Winsize{Rows: 30, Cols: 90}); err != nil {
 		t.Fatal(err)
 	}
 	tty := hostTerminal(f, f, true)

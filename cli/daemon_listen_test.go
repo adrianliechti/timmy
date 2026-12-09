@@ -111,8 +111,10 @@ func TestListenDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pingDaemon(t, ln, func(ctx context.Context) (net.Conn, error) { return dialPipe(ctx, pipe) })
+	// The check opens the pipe as a client would, so it comes while the
+	// listener waits.
 	checkPipePrivate(t, pipe)
+	pingDaemon(t, ln, func(ctx context.Context) (net.Conn, error) { return dialPipe(ctx, pipe) })
 }
 
 // The daemon's default is a socket in the state directory, and on Windows

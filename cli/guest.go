@@ -117,7 +117,12 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	if err = roomette.Run(ctx, cfg); err != nil {
 		return err
 	}
+	// The guest's writes may have moved the file's offset: on Windows a
+	// write at an offset of a synchronous handle moves it too.
 	out := disks[3].File
+	if _, err = out.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	if j.Build == nil {
 		_, err = io.Copy(stdout, out)
 		return err
