@@ -86,6 +86,8 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		return nil
 	case "compose":
 		return c.compose(ctx, args[1:])
+	case "cluster":
+		return c.clusterCommand(ctx, args[1:])
 	case "daemon":
 		return c.daemon(ctx, args[1:])
 	}
@@ -113,6 +115,7 @@ func (c Command) usage() string {
 Containers:
   run           Run a container
   compose       Run the services of a Compose file
+  cluster       Run a local Kubernetes development cluster
   volume, v     Manage volumes: create, list, inspect, delete, prune
   daemon        Serve the Docker API, for docker and docker compose
 

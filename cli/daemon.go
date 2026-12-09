@@ -54,11 +54,12 @@ Press Ctrl-C to stop the daemon and its containers.
 Options:
 `
 
-func (cmd Command) daemon(ctx context.Context, args []string) error {
+func (cmd Command) daemon(ctx context.Context, args []string) (result error) {
 	f := pflag.NewFlagSet("daemon", pflag.ContinueOnError)
 	f.SetOutput(cmd.Stdout)
 	host := f.StringP("host", "H", "", "Where to listen: unix://PATH, tcp://127.0.0.1:PORT, or on Windows npipe:////./pipe/NAME (default unix://$TIMMY_HOME/docker.sock, on Windows npipe:////./pipe/timmy)")
 	debug := f.Bool("debug", false, "Print each request of the API")
+	noContext := f.Bool("no-context", false, "Leave the Docker CLI context as it is")
 	f.Usage = func() {
 		fmt.Fprintf(cmd.Stdout, daemonUsage, cmd.Name)
 		f.PrintDefaults()
@@ -101,9 +102,35 @@ func (cmd Command) daemon(ctx context.Context, args []string) error {
 		ln.Close()
 		return err
 	}
-	fmt.Fprintf(cmd.Stderr, "Docker API at %s\n\n", *host)
-	fmt.Fprintf(cmd.Stderr, "  export DOCKER_HOST=%s\n\n", *host)
-	fmt.Fprintf(cmd.Stderr, "or for a context of its own:\n\n  docker context create timmy --docker host=%s\n  docker context use timmy\n\n", *host)
+	endpoint := *host
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok {
+		clientAddr := *addr
+		if addr.IP.IsUnspecified() {
+			clientAddr.IP = net.IPv6loopback
+			if addr.IP.To4() != nil {
+				clientAddr.IP = net.IPv4(127, 0, 0, 1)
+			}
+		}
+		endpoint = "tcp://" + clientAddr.String()
+	} else if path, ok := strings.CutPrefix(endpoint, "unix://"); ok {
+		if abs, err := filepath.Abs(path); err == nil {
+			endpoint = "unix://" + abs
+		}
+	}
+	fmt.Fprintf(cmd.Stderr, "Docker API at %s\n", endpoint)
+	if !*noContext {
+		name, restore, err := selectDockerContext(ctx, loginDir(), endpoint)
+		if err != nil {
+			fmt.Fprintf(cmd.Stderr, "Could not select the Docker context: %v\nUse DOCKER_HOST=%s to connect.\n", err, endpoint)
+		} else {
+			fmt.Fprintf(cmd.Stderr, "Selected Docker context %s (docker --context %s ps).\n", name, name)
+			defer func() {
+				if err := restore(); err != nil {
+					result = errors.Join(result, fmt.Errorf("restore Docker context: %w", err))
+				}
+			}()
+		}
+	}
 	fmt.Fprintln(cmd.Stderr, "Press Ctrl-C to stop the daemon and its containers.")
 	d.restartContainers()
 	server := &http.Server{Handler: d.handler(), ReadHeaderTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) }}

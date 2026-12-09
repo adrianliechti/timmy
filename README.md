@@ -176,18 +176,41 @@ A service's guest has the CPUs and the memory of its `cpus` and `mem_limit`, or 
 
 Named volumes are [volumes](#volumes) named after the project and the volume, such as `myapp_data`. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
 
+## Kubernetes
+
+`timmy cluster run` boots a single Kubernetes node in a Roomette guest. Leave it running and use `kubectl` in another terminal. The control plane and workloads share the node, which defaults to 2 CPUs and 4 GiB. The API listens on an available loopback port.
+
+```sh
+timmy cluster run --name dev
+# In another terminal, once timmy selects the context
+kubectl get nodes
+kubectl get pods -A
+```
+
+Timmy adds the cluster, user and context to your kubeconfig and selects that context. Use `--kubeconfig PATH` to choose the file. Otherwise Timmy uses the first path in `KUBECONFIG`, or `~/.kube/config`, and checks all files in the search path for an existing name. Ctrl-C stops the guest and discards its writable disk. Timmy rereads the kubeconfig, removes its temporary entries and restores the preceding context if it is still available. A context you selected while the cluster ran stays selected.
+
+The first run pulls `docker.io/kindest/node:v1.35.5` by digest. The node image includes the Kubernetes control plane, etcd, kube-proxy, CoreDNS, the pause image and kindnet. Later runs can boot from Timmy's image cache. To pull through an Artifactory mirror, point `TIMMY_CLUSTER_NODE_REPOSITORY` or `--node-repository` at the mirrored repository. The version and multi-platform manifest digest stay pinned. A private mirror uses the credentials from `timmy registry login` or Docker.
+
+```sh
+TIMMY_CLUSTER_NODE_REPOSITORY=artifacts.example.com/dockerhub/kindest/node timmy cluster run
+```
+
+`--cpus`, `--memory` and `--api-port` set the node size and host port. `--cni PATH` installs a pod network from a manifest, and `--cni NONE` leaves installation to you. Workload images use the registries named in their pod specs.
+
 ## Docker API
 
 `timmy daemon` serves the Docker Engine API, so that `docker`, `docker compose`, Testcontainers and other clients of Docker run their containers with timmy. It runs in the foreground and listens on `docker.sock` in the storage directory, or on Windows on the named pipe `//./pipe/timmy`. Only you can open either.
 
 ```sh
 timmy daemon
-export DOCKER_HOST=unix://$HOME/.timmy/docker.sock
+# In another terminal
 docker run --rm -it alpine
 docker compose up --build --wait
 ```
 
-A context of its own keeps `DOCKER_HOST` as it is: `docker context create timmy --docker host=unix://$HOME/.timmy/docker.sock` and `docker context use timmy`. `--host` listens elsewhere: `unix://PATH`, `npipe:////./pipe/NAME`, or `tcp://127.0.0.1:PORT`, which has neither TLS nor a login, so whoever reaches it runs containers with your files. The daemon speaks version 1.47 of the API, and clients of version 1.24 and later talk to it.
+The daemon selects a Docker context for its endpoint in `DOCKER_CONFIG` or `~/.docker`. It uses `timmy` when available and prints the selected name. On exit it restores the previous context if its own is still selected, and removes the temporary context it created. A pre-existing context for the endpoint stays. `--no-context` leaves context management to you. If your shell sets `DOCKER_HOST` or `DOCKER_CONTEXT`, use `docker --context NAME` to select the printed context explicitly.
+
+`--host` listens elsewhere: `unix://PATH`, `npipe:////./pipe/NAME`, or `tcp://127.0.0.1:PORT`, which has neither TLS nor a login, so whoever reaches it runs containers with your files. The daemon speaks version 1.47 of the API, and clients of version 1.24 and later talk to it.
 
 Press Ctrl-C to stop the daemon. Each container that runs gets its stop signal and its stop timeout, by default ten seconds, to exit. Containers, with their files and logs, networks and volumes stay for the next daemon, which starts again the containers whose restart policy is `always`, or `unless-stopped` where they were not stopped.
 

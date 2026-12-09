@@ -31,6 +31,8 @@ func TestEmbeddedCommandHelp(t *testing.T) {
 		{[]string{"v", "rm", "--help"}, "mytool container volume delete [OPTIONS] [NAME...]"},
 		{[]string{"compose", "--help"}, "Usage: mytool container compose [OPTIONS] COMMAND"},
 		{[]string{"compose", "run", "--help"}, "mytool container compose run [OPTIONS] [SERVICE...]"},
+		{[]string{"cluster", "--help"}, "Usage: mytool container cluster COMMAND"},
+		{[]string{"cluster", "run", "--help"}, "mytool container cluster run [OPTIONS]"},
 		{[]string{"compose", "-f", "missing.yaml", "images", "--help"}, "mytool container compose images"},
 	} {
 		stdout.Reset()
