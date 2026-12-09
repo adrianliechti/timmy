@@ -579,7 +579,18 @@ func serviceNames(s types.ServiceConfig) []string {
 func (r *serviceRun) wait(ctx context.Context) error {
 	group, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	defer context.AfterFunc(ctx, func() { r.log.event("", "Stopping the services") })()
+	// An interruption is told as it comes, in a goroutine of its own, and
+	// before wait returns: the services may all have stopped first.
+	said := make(chan struct{})
+	say := context.AfterFunc(ctx, func() {
+		r.log.event("", "Stopping the services")
+		close(said)
+	})
+	defer func() {
+		if !say() {
+			<-said
+		}
+	}()
 	names := slices.Sorted(maps.Keys(r.services))
 	finished := make(chan string, len(names))
 	for _, name := range names {
