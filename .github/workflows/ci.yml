@@ -15,7 +15,7 @@ name: CI
 
 on:
   push:
-    branches: [main, claude/zealous-fermi-eqdmu6] # TEMPORARY: the branch's own runs, until it is ready
+    branches: [main]
     paths-ignore: ["**.md", LICENSE]
   pull_request:
     paths-ignore: ["**.md", LICENSE]
