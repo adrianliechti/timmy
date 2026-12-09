@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/adrianliechti/roomette v0.2.1-0.20261209183642-4a98f26a81b2
+	github.com/adrianliechti/roomette v0.2.1-0.20261209223659-866afb6563ce
 	github.com/compose-spec/compose-go/v2 v2.17.0
 	github.com/containerd/console v1.0.5
 	github.com/creack/pty v1.1.24
