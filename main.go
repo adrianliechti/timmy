@@ -19,7 +19,9 @@ func main() {
 		fmt.Println("timmy version", version)
 		return
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// A closed terminal sends SIGHUP: the cluster and the daemon still
+	// restore the contexts that they selected.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	// The first signal asks the command to end, which for the services of a
 	// project means stopping them. A second one ends the process at once.
 	context.AfterFunc(ctx, stop)

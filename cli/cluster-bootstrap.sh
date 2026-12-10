@@ -29,6 +29,9 @@ EOF
 # A development control plane can also run with a single CPU.
 kubeadm init --config=/run/timmy-kubeadm.yaml --ignore-preflight-errors=NumCPU --skip-token-print
 kubectl taint node "$NODE_NAME" node-role.kubernetes.io/control-plane-
+# KIND's local-path provisioner is the default StorageClass, so that
+# PersistentVolumeClaims bind. Its images are in the node image.
+kubectl apply -f /kind/manifests/default-storage.yaml
 if [ "$CNI" != NONE ]; then
     if [ "$CNI" = default ]; then
         sed 's|{{ .PodSubnet }}|10.244.0.0/16|g' /kind/manifests/default-cni.yaml >/run/timmy-cni.yaml

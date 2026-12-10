@@ -217,7 +217,7 @@ func availableKubeContext(paths []string, name string) ([]kubeConfig, []byte, er
 	}
 	for _, cfg := range configs {
 		if hasKubeName(cfg.Contexts, name) || hasKubeName(cfg.Clusters, name) || hasKubeName(cfg.Users, name) {
-			return nil, nil, fmt.Errorf("kubeconfig already contains %q, choose another --name", name)
+			return nil, nil, fmt.Errorf("kubeconfig already contains %q: choose another --name, or if a run that did not stop cleanly left it, remove it with\n  kubectl config delete-context %[1]s; kubectl config delete-cluster %[1]s; kubectl config delete-user %[1]s", name)
 		}
 	}
 	return configs, original, nil

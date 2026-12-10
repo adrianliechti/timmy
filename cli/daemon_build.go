@@ -251,7 +251,9 @@ func (b *buildGuest) boot(ctx context.Context, run *builderRun, ready func(net.C
 		quoted[i] = shQuote(arg)
 	}
 	cfg.InitFiles = initFiles()
-	addBuilderFiles(cfg.InitFiles)
+	if err := addBuilderFiles(cfg.InitFiles); err != nil {
+		return err
+	}
 	cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	cfg.InitFiles["timmy-serve"] = []byte(fmt.Sprintf("port=%d\n", ln.Port()))
 	cfg.Network, err = roomette.NewNetwork(context.WithoutCancel(ctx))

@@ -348,12 +348,15 @@ func (d *daemon) imageHistory(w http.ResponseWriter, r *http.Request, raw string
 	return nil
 }
 
-// registryAuth reads the credentials that a client sends for a registry,
-// with the daemon's own for when it sends none.
-func (d *daemon) registryAuth(r *http.Request) authn.Keychain {
+// registryAuth reads the credentials that a client sends for the registry
+// of image, with the daemon's own for when it sends none, and for other
+// registries, such as a mirror's.
+func (d *daemon) registryAuth(r *http.Request, image string) authn.Keychain {
+	own := d.cmd.registryKeychain()
 	header := r.Header.Get("X-Registry-Auth")
-	if header == "" {
-		return d.cmd.registryKeychain()
+	ref, err := name.ParseReference(image)
+	if header == "" || err != nil {
+		return own
 	}
 	data, err := base64.URLEncoding.DecodeString(header)
 	if err != nil {
@@ -361,15 +364,24 @@ func (d *daemon) registryAuth(r *http.Request) authn.Keychain {
 	}
 	var auth registry.AuthConfig
 	if err != nil || json.Unmarshal(data, &auth) != nil || (auth.Username == "" && auth.Password == "" && auth.Auth == "" && auth.IdentityToken == "" && auth.RegistryToken == "") {
-		return d.cmd.registryKeychain()
+		return own
 	}
-	return clientKeychain{authn.AuthConfig{Username: auth.Username, Password: auth.Password, Auth: auth.Auth, IdentityToken: auth.IdentityToken, RegistryToken: auth.RegistryToken}}
+	return clientKeychain{authn.AuthConfig{Username: auth.Username, Password: auth.Password, Auth: auth.Auth, IdentityToken: auth.IdentityToken, RegistryToken: auth.RegistryToken},
+		ref.Context().RegistryStr(), own}
 }
 
-// clientKeychain is the credentials that a client sent with a request.
-type clientKeychain struct{ auth authn.AuthConfig }
+// clientKeychain is the credentials that a client sent with a request, for
+// the one registry that the request names.
+type clientKeychain struct {
+	auth     authn.AuthConfig
+	registry string
+	others   authn.Keychain
+}
 
-func (k clientKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+func (k clientKeychain) Resolve(res authn.Resource) (authn.Authenticator, error) {
+	if res.RegistryStr() != k.registry {
+		return k.others.Resolve(res)
+	}
 	return authn.FromConfig(k.auth), nil
 }
 
@@ -438,7 +450,7 @@ func (d *daemon) pullRequest(w http.ResponseWriter, r *http.Request) error {
 		}
 		platforms = []v1.Platform{chosen}
 	}
-	cmd := Command{Name: d.cmd.Name, Stdout: io.Discard, Stderr: io.Discard, keychain: d.registryAuth(r)}
+	cmd := Command{Name: d.cmd.Name, Stdout: io.Discard, Stderr: io.Discard, keychain: d.registryAuth(r, ref.String())}
 	p := newProgress(w)
 	familiar := reference.FamiliarString(ref)
 	id := tag
@@ -710,7 +722,7 @@ func (d *daemon) pushRequest(w http.ResponseWriter, r *http.Request, raw string)
 		}
 	}
 	var out bytes.Buffer
-	cmd := Command{Name: d.cmd.Name, Stdout: &out, Stderr: io.Discard, keychain: d.registryAuth(r)}
+	cmd := Command{Name: d.cmd.Name, Stdout: &out, Stderr: io.Discard, keychain: d.registryAuth(r, ref)}
 	p := newProgress(w)
 	named := mustNamed(ref)
 	p.status("", "The push refers to repository [%s]", named.Name())
@@ -741,13 +753,20 @@ func mustNamed(s string) reference.Named {
 // and Compose do to compare it with the local one.
 func (d *daemon) distributionInspect(w http.ResponseWriter, r *http.Request) error {
 	raw := strings.TrimSuffix(r.PathValue("rest"), "/json")
-	ref, err := name.ParseReference(raw)
-	if err != nil {
+	if _, err := name.ParseReference(raw); err != nil {
 		return badRequest("invalid reference format: %v", err)
+	}
+	mirrors, err := loadMirrors()
+	if err != nil {
+		return err
+	}
+	ref, err := name.ParseReference(mirrors.rewrite(raw))
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(d.registryAuth(r)))
+	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(d.registryAuth(r, raw)))
 	if err != nil {
 		return registryError(raw, err)
 	}

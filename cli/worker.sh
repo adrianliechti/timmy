@@ -47,6 +47,8 @@ cat >/run/timmy-buildkit.toml <<TOML
 [worker.oci]
   max-parallelism = ${TIMMY_CPUS:-1}
 TOML
+# The host's mirrors of whole registries, as [registry."NAME"] tables.
+cat /run/kw-lower/timmy-registries >>/run/timmy-buildkit.toml 2>/dev/null || :
 buildkitd --config /run/timmy-buildkit.toml --root "$base/cache" --addr "$BUILDKIT_HOST" \
     --containerd-worker=false --oci-worker=true --oci-worker-net=host \
     --oci-worker-snapshotter=overlayfs --oci-worker-binary=/run/timmy-crun \

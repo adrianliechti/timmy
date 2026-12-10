@@ -12,19 +12,16 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-func TestClusterRunOptions(t *testing.T) {
-	t.Setenv("TIMMY_CLUSTER_NODE_REPOSITORY", "mirror.example.com/docker/kindest/node")
-	for _, tc := range []struct{ flags, repo string }{
-		{"", "mirror.example.com/docker/kindest/node"},
-		{"--node-repository localhost:5000/other/node", "localhost:5000/other/node"},
-	} {
-		o, err := parseClusterRun(strings.Fields(tc.flags), io.Discard, "timmy cluster")
-		if err != nil || o.image != tc.repo+"@"+strings.Split(nodeImageVersion, "@")[1] || o.size != (guestSize{2, 4 << 30}) {
-			t.Errorf("%q: %+v, %v", tc.flags, o, err)
-		}
+func TestClusterOptions(t *testing.T) {
+	o, err := parseCluster(strings.Fields("--name dev --cpus 3"), io.Discard, "timmy")
+	if err != nil || o.name != "dev" || o.size != (guestSize{3, 4 << 30}) {
+		t.Errorf("options: %+v, %v", o, err)
 	}
-	for _, flags := range []string{"--name ../a", "--name Upper", "--node-repository bad:latest", "--node-repository https://mirror.example.com/x", "--memory 128m", "--api-port 65536", "unexpected"} {
-		if _, err := parseClusterRun(strings.Fields(flags), io.Discard, "timmy cluster"); err == nil {
+	if image, err := localReference(nodeImage); err != nil || image != nodeImage {
+		t.Errorf("node image %s is not a normalized digest reference: %s, %v", nodeImage, image, err)
+	}
+	for _, flags := range []string{"--name ../a", "--name Upper", "--memory 128m", "--api-port 65536", "run", "--node-repository x"} {
+		if _, err := parseCluster(strings.Fields(flags), io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted %s", flags)
 		}
 	}

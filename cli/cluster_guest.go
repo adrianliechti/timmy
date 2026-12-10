@@ -34,10 +34,10 @@ type clusterCredentials struct {
 
 // runClusterNode boots a private copy of the KIND node disk and delivers
 // its client certificate once kubeadm and the network are ready.
-func (cmd Command) runClusterNode(ctx context.Context, state, dir string, network *roomette.Network, o clusterOptions, manifest []byte, ready func(clusterCredentials) (func() error, error)) error {
-	img, err := cmd.resolveRunImage(ctx, state, runOptions{image: o.image, platform: hostPlatform()})
+func (cmd Command) runClusterNode(ctx context.Context, state, dir string, network *roomette.Network, o clusterOptions, manifest []byte, mirrors registryMirrors, ready func(clusterCredentials) (func() error, error)) error {
+	img, err := cmd.resolveRunImage(ctx, state, runOptions{image: nodeImage, platform: hostPlatform()})
 	if err != nil {
-		return fmt.Errorf("resolve node image %s: %w", o.image, err)
+		return fmt.Errorf("resolve node image %s: %w", nodeImage, err)
 	}
 	path, _, err := cmd.rootfsDisk(ctx, state, img, dir)
 	if err != nil {
@@ -66,6 +66,10 @@ func (cmd Command) runClusterNode(ctx context.Context, state, dir string, networ
 	files["kw/layer/usr/local/sbin/kw-init"] = clusterInit
 	files["timmy-node-init"] = clusterNodeInit
 	files["timmy-bootstrap"] = clusterBootstrap
+	// The pods pull through the mirrors of whole registries as well.
+	if registries := mirrors.containerdRegistries(); len(registries) != 0 {
+		files["timmy-registries"] = registries
+	}
 	cni := "default"
 	if strings.EqualFold(o.cni, "NONE") {
 		cni = "NONE"

@@ -87,7 +87,7 @@ func (c Command) Run(ctx context.Context, args []string) error {
 	case "compose":
 		return c.compose(ctx, args[1:])
 	case "cluster":
-		return c.clusterCommand(ctx, args[1:])
+		return c.cluster(ctx, args[1:])
 	case "daemon":
 		return c.daemon(ctx, args[1:])
 	}

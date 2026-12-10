@@ -272,9 +272,15 @@ func platformImage(idx v1.ImageIndex, d v1.Descriptor, want v1.Platform, stage l
 }
 
 // pullImage pulls an image for the first of platforms that the registry has
-// it for, or else for the first.
+// it for, or else for the first. A mirror's image is kept under the name of
+// the image: the mirror stands in for its registry.
 func (cmd Command) pullImage(ctx context.Context, state, image string, platforms ...v1.Platform) (v1.Image, error) {
-	ref, err := name.ParseReference(image)
+	mirrors, err := loadMirrors()
+	if err != nil {
+		return nil, err
+	}
+	source := mirrors.rewrite(image)
+	ref, err := name.ParseReference(source)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +294,11 @@ func (cmd Command) pullImage(ctx context.Context, state, image string, platforms
 			return nil, err
 		}
 	}
-	fmt.Fprintln(cmd.Stderr, "Pulling", image, "for", platform.String())
+	if source != image {
+		fmt.Fprintln(cmd.Stderr, "Pulling", image, "from", source, "for", platform.String())
+	} else {
+		fmt.Fprintln(cmd.Stderr, "Pulling", image, "for", platform.String())
+	}
 	dir := filepath.Join(state, "images")
 	idx, err := openStore(dir)
 	if err != nil {

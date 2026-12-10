@@ -85,6 +85,26 @@ The first container of an image unpacks its files once, in a guest of its own th
 
 Use `timmy COMMAND --help` for the options. Set `TIMMY_HOME` to change the local storage directory from `~/.timmy`.
 
+## Registry mirrors
+
+A mirror stands in for a registry or a single repository when timmy pulls, for example an Artifactory remote repository for Docker Hub. List mirrors in `config.yaml` in the storage directory, or in `TIMMY_MIRRORS` as comma-separated `FROM=TO` pairs, which take precedence.
+
+```yaml
+# ~/.timmy/config.yaml
+mirrors:
+  docker.io: artifacts.example.com/dockerhub
+  ghcr.io: artifacts.example.com/ghcr
+  postgres: registry.example.org/library/postgres
+```
+
+```sh
+TIMMY_MIRRORS=docker.io=artifacts.example.com/dockerhub timmy run --rm alpine
+```
+
+Names are normalized as Docker does: `postgres` is `docker.io/library/postgres`, so `postgres:16` comes from `registry.example.org/library/postgres:16`. The longest matching name wins, so `docker.io` covers the rest of Docker Hub, and `alpine` comes from `artifacts.example.com/dockerhub/library/alpine`. Tags and digests stay as they are, and timmy checks a pinned digest. The image keeps its own name locally, so `timmy image list` shows `postgres:16`. Pushes go to the registry that the name says.
+
+A private mirror uses the credentials of `timmy registry login` for its registry. The daemon does not send a mirror the credentials that a Docker client sends for the original registry. Builds and the pods of `timmy cluster` pull through the mirrors of whole registries, such as `docker.io` and `ghcr.io` above, and fall back to the registry itself. Mirrors of single repositories do not apply to them. Pods pull from a mirror without credentials. A running daemon's builder keeps the mirrors that it started with.
+
 ## Volumes
 
 A named volume keeps data from one container to the next. It is a directory below `volumes` in the storage directory, made by `volume create` or by the first container that mounts it, and it stays until it is deleted. `timmy v` is short for `timmy volume`.
@@ -178,24 +198,22 @@ Named volumes are [volumes](#volumes) named after the project and the volume, su
 
 ## Kubernetes
 
-`timmy cluster run` boots a single Kubernetes node in a Roomette guest. Leave it running and use `kubectl` in another terminal. The control plane and workloads share the node, which defaults to 2 CPUs and 4 GiB. The API listens on an available loopback port.
+`timmy cluster` boots a single Kubernetes node in a Roomette guest and runs until Ctrl-C. Use `kubectl` in another terminal. The control plane and workloads share the node, which defaults to 2 CPUs and 4 GiB. The API listens on an available loopback port.
 
 ```sh
-timmy cluster run --name dev
+timmy cluster --name dev
 # In another terminal, once timmy selects the context
 kubectl get nodes
 kubectl get pods -A
 ```
 
-Timmy adds the cluster, user and context to your kubeconfig and selects that context. Use `--kubeconfig PATH` to choose the file. Otherwise Timmy uses the first path in `KUBECONFIG`, or `~/.kube/config`, and checks all files in the search path for an existing name. Ctrl-C stops the guest and discards its writable disk. Timmy rereads the kubeconfig, removes its temporary entries and restores the preceding context if it is still available. A context you selected while the cluster ran stays selected.
+Timmy adds the cluster, user and context to your kubeconfig and selects that context. Use `--kubeconfig PATH` to choose the file. Otherwise Timmy uses the first path in `KUBECONFIG`, or `~/.kube/config`, and checks all files in the search path for an existing name.
 
-The first run pulls `docker.io/kindest/node:v1.35.5` by digest. The node image includes the Kubernetes control plane, etcd, kube-proxy, CoreDNS, the pause image and kindnet. Later runs can boot from Timmy's image cache. To pull through an Artifactory mirror, point `TIMMY_CLUSTER_NODE_REPOSITORY` or `--node-repository` at the mirrored repository. The version and multi-platform manifest digest stay pinned. A private mirror uses the credentials from `timmy registry login` or Docker.
+Ctrl-C, or closing the terminal, stops the guest at once and discards its disk. Timmy rereads the kubeconfig, removes its temporary entries and restores the preceding context if it is still available. A context you selected while the cluster ran stays selected. The next run starts an empty cluster with new certificates: deployments, secrets, persistent volumes and the images that pods pulled do not carry over. If timmy could not clean up, as after `kill -9`, the next run of the name says how to remove the entries that are left.
 
-```sh
-TIMMY_CLUSTER_NODE_REPOSITORY=artifacts.example.com/dockerhub/kindest/node timmy cluster run
-```
+The first run pulls `docker.io/kindest/node:v1.35.5` by digest. The node image includes the Kubernetes control plane, etcd, kube-proxy, CoreDNS, the pause image, kindnet and the local-path provisioner, the default StorageClass. Later runs boot from timmy's image cache. A [mirror](#registry-mirrors) of `docker.io` serves the node image too, with the same digest.
 
-`--cpus`, `--memory` and `--api-port` set the node size and host port. `--cni PATH` installs a pod network from a manifest, and `--cni NONE` leaves installation to you. Workload images use the registries named in their pod specs.
+`--cpus`, `--memory` and `--api-port` set the node size and host port. `--cni PATH` installs a pod network from a manifest, and `--cni NONE` leaves installation to you.
 
 ## Docker API
 

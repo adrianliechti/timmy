@@ -99,7 +99,9 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		for i, arg := range args {
 			quoted[i] = shQuote(arg)
 		}
-		addBuilderFiles(cfg.InitFiles)
+		if err := addBuilderFiles(cfg.InitFiles); err != nil {
+			return err
+		}
 		cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	} else {
 		cfg.InitFiles["timmy-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/vdd\n")
@@ -375,10 +377,18 @@ func (disks *guestDisks) open(path string, readonly bool, capacity int64) error 
 // addBuilderFiles adds to the init files of a guest the scripts that BuildKit's
 // worker needs: the worker itself, and the runtime that it puts between
 // BuildKit and crun. A guest that builds, for timmy build or for timmy
-// daemon, has both.
-func addBuilderFiles(files map[string][]byte) {
+// daemon, has both, and the registry mirrors for BuildKit's configuration.
+func addBuilderFiles(files map[string][]byte) error {
+	mirrors, err := loadMirrors()
+	if err != nil {
+		return err
+	}
 	files["timmy-worker"] = []byte(workerScript)
 	files["timmy-runtime"] = runtimeScript
+	if registries := mirrors.buildkitRegistries(); len(registries) != 0 {
+		files["timmy-registries"] = registries
+	}
+	return nil
 }
 
 func initFiles() map[string][]byte {
