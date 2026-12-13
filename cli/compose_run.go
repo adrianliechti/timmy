@@ -222,6 +222,15 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 		hostname: cmp.Or(s.Hostname, s.Name), stopSignal: s.StopSignal,
 		init: s.Init != nil && *s.Init, readOnly: s.ReadOnly,
 	}
+	for name := range s.Networks {
+		if project.Networks[name].Internal {
+			if len(s.Networks) > 1 {
+				return o, nil, errors.New("a service on an internal network can only join that one network")
+			}
+			o.internalNetwork = name
+			o.policy = roomette.NetworkIsolated
+		}
+	}
 	if s.Entrypoint != nil {
 		o.entrypoint = s.Entrypoint
 	}
@@ -456,22 +465,18 @@ func (s *service) markStarted() { s.once.Do(func() { close(s.started) }) }
 
 // serviceRun is the state of one compose run.
 //
-// Every service has a guest of its own, and the guests of a project are on
-// one network of their own, as the containers of a Compose project are:
-// each has an address there, and the others reach every port of it, TCP or
-// UDP, by its names. The host reaches a service through the ports that it
-// publishes, and no other project's services reach it at all. A service
-// with the host's network (network_mode: host) is not on the project's: its
-// localhost is the host's, where it finds the ports that the others
-// publish.
+// Each service has its own guest. Services on the same network reach
+// one another by name over TCP and UDP. Published ports are available
+// on the host, including to services with network_mode set to host.
 type serviceRun struct {
 	options  composeRunOptions
 	services map[string]*service
 	log      *serviceLog
 	// start runs the container of a service until it exits.
 	start func(context.Context, *service, runOptions) error
-	// network is the project's, once a service is on it.
-	network *roomette.Network
+	// Each internal network has its own guests and DNS. The empty key
+	// is the ordinary project network.
+	networks map[string]*roomette.Network
 }
 
 // hostNetwork is whether a service has the host's network instead of a
@@ -485,19 +490,24 @@ func hostNetwork(s types.ServiceConfig) bool { return s.NetworkMode == "host" }
 // error where a port could not be published.
 func (r *serviceRun) connect(ctx context.Context) (warnings []string, err error) {
 	names := slices.Sorted(maps.Keys(r.services))
+	r.networks = make(map[string]*roomette.Network)
 	for _, name := range names {
 		s := r.services[name]
 		if hostNetwork(s.config) {
 			s.options.loopback = true
 			continue
 		}
-		if r.network == nil {
+		key := s.options.internalNetwork
+		lan := r.networks[key]
+		if lan == nil {
 			// It outlasts ctx for the grace period of the services.
-			if r.network, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
+			lan, err = roomette.NewNetworkWithPolicy(context.WithoutCancel(ctx), s.options.policy)
+			if err != nil {
 				return warnings, err
 			}
+			r.networks[key] = lan
 		}
-		if s.options.network, err = r.network.Join(serviceNames(s.config)...); err != nil {
+		if s.options.network, err = lan.Join(serviceNames(s.config)...); err != nil {
 			return warnings, fmt.Errorf("service %s: %w", name, err)
 		}
 		for _, port := range s.options.ports {
@@ -519,7 +529,8 @@ func (r *serviceRun) connect(ctx context.Context) (warnings []string, err error)
 		s.options.hosts = []string{own + " " + strings.Join(serviceNames(s.config), " ")}
 		s.options.direct = nil
 		for _, other := range names {
-			if other == name || s.options.network == nil || r.services[other].options.network == nil {
+			peer := r.services[other].options
+			if other == name || s.options.network == nil || peer.network == nil || peer.internalNetwork != s.options.internalNetwork {
 				continue
 			}
 			called := serviceNames(r.services[other].config)
@@ -528,7 +539,7 @@ func (r *serviceRun) connect(ctx context.Context) (warnings []string, err error)
 					called = append(called, alias)
 				}
 			}
-			s.options.hosts = append(s.options.hosts, r.services[other].options.network.IP()+" "+strings.Join(called, " "))
+			s.options.hosts = append(s.options.hosts, peer.network.IP()+" "+strings.Join(called, " "))
 			s.options.direct = append(s.options.direct, called...)
 		}
 		for _, host := range slices.Sorted(maps.Keys(s.config.ExtraHosts)) {
@@ -548,10 +559,10 @@ func (r *serviceRun) connect(ctx context.Context) (warnings []string, err error)
 	return warnings, nil
 }
 
-// disconnect ends the project's network, and with it the published ports.
+// disconnect closes all of the project's networks and published ports.
 func (r *serviceRun) disconnect() {
-	if r.network != nil {
-		r.network.Close()
+	for _, lan := range r.networks {
+		lan.Close()
 	}
 }
 

@@ -58,7 +58,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	// which has its ports already and outlasts its restarts.
 	netw := o.network
 	if netw == nil && !o.offline {
-		if netw, err = roomette.NewNetwork(context.WithoutCancel(ctx)); err != nil {
+		if netw, err = roomette.NewNetworkWithPolicy(context.WithoutCancel(ctx), o.policy); err != nil {
 			return err
 		}
 		defer netw.Close()
@@ -291,12 +291,18 @@ func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Sp
 		capabilities.Effective = caps
 		capabilities.Permitted = caps
 	}
+	// A restricted container gets only proxies explicitly set in the
+	// image or by its caller. The host's proxy may be on its loopback.
+	env := c.Env
+	if o.policy == roomette.NetworkDefault {
+		env = append(proxyEnv(os.Environ(), o.direct), env...)
+	}
 	spec := &specs.Spec{
 		Version:  specs.Version,
 		Root:     &specs.Root{Path: "rootfs", Readonly: o.readOnly},
 		Hostname: cmp.Or(o.hostname, "timmy"),
 		Process: &specs.Process{
-			Args: args, Env: containerEnv(append(proxyEnv(os.Environ(), o.direct), c.Env...), o.env, o.tty), Cwd: working, User: id,
+			Args: args, Env: containerEnv(env, o.env, o.tty), Cwd: working, User: id,
 			Capabilities:    capabilities,
 			NoNewPrivileges: true,
 		},

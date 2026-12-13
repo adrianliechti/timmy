@@ -139,13 +139,21 @@ func (d *daemon) findNetwork(ref string) (*daemonNetwork, error) {
 	return found, nil
 }
 
+// The saved network record also determines access after a daemon restart.
+func (n *daemonNetwork) policy() roomette.NetworkPolicy {
+	if n.rec.Internal {
+		return roomette.NetworkIsolated
+	}
+	return roomette.NetworkDefault
+}
+
 // join puts a container's guest on the network, with the names that the
 // others find it by.
 func (n *daemonNetwork) join(ctx context.Context, id, name string, names []string) (*networkMember, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.lan == nil {
-		lan, err := roomette.NewNetwork(context.WithoutCancel(ctx))
+		lan, err := roomette.NewNetworkWithPolicy(context.WithoutCancel(ctx), n.policy())
 		if err != nil {
 			return nil, err
 		}
@@ -310,11 +318,7 @@ func (d *daemon) createNetwork(w http.ResponseWriter, r *http.Request) error {
 	d.networks[n.rec.ID] = n
 	d.mu.Unlock()
 	d.events.publish(events.NetworkEventType, events.ActionCreate, n.rec.ID, map[string]string{"name": n.rec.Name, "type": "bridge"})
-	var warning string
-	if req.Internal {
-		warning = "timmy does not keep the containers of an internal network from reaching the internet"
-	}
-	writeJSON(w, http.StatusCreated, network.CreateResponse{ID: n.rec.ID, Warning: warning})
+	writeJSON(w, http.StatusCreated, network.CreateResponse{ID: n.rec.ID})
 	return nil
 }
 

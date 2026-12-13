@@ -414,6 +414,67 @@ services:
 	}
 }
 
+func TestComposeInternalNetworks(t *testing.T) {
+	composeProject(t, map[string]string{"compose.yaml": `
+services:
+  db:
+    image: db
+  client:
+    image: client
+    networks: [default]
+  other:
+    image: other
+    networks: [separate]
+  web:
+    image: web
+    networks: [outside]
+  mixed:
+    image: mixed
+    networks: [outside, separate]
+networks:
+  default:
+    internal: true
+  separate:
+    internal: true
+  outside: {}
+`})
+	project, err := (composeSource{}).load(t.Context(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &serviceRun{services: map[string]*service{}}
+	defer run.disconnect()
+	for name, cfg := range project.Services {
+		o, _, err := serviceOptions(project, cfg, cfg.Image, hostPlatform())
+		if name == "mixed" {
+			if err == nil || !strings.Contains(err.Error(), "internal network") {
+				t.Fatalf("mixed networks: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.services[name] = &service{config: cfg, options: o}
+	}
+	if _, err := run.connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(run.networks) != 3 {
+		t.Fatalf("got %d networks", len(run.networks))
+	}
+	for name, s := range run.services {
+		o := s.options
+		if o.network == nil || (o.policy == roomette.NetworkIsolated) != (name != "web") {
+			t.Errorf("network of %s: %+v", name, o)
+		}
+		peer := map[string]string{"db": "client", "client": "db"}[name]
+		if peer == "" && len(o.hosts) != 1 || peer != "" && (len(o.hosts) != 2 || o.hosts[1] != run.services[peer].options.network.IP()+" "+peer) {
+			t.Errorf("hosts of %s: %v", name, o.hosts)
+		}
+	}
+}
+
 func TestServiceNetwork(t *testing.T) {
 	t.Setenv("TAG", "v1")
 	composeProject(t, map[string]string{"service.env": "", "compose.yaml": strings.Replace(composeFile, "volumes:\n  data:", `  cache:
@@ -786,6 +847,9 @@ services:
       sized:
         condition: service_completed_successfully
     command: ["/probe", "call", "server:8042", "other:8042", "udp/server:8043", "udp/other:8043"]
+networks:
+  default:
+    internal: true
 configs:
   app.conf:
     content: |

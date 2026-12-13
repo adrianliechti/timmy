@@ -44,6 +44,7 @@ type runOptions struct {
 	// in Docker: what either side listens on, the other reaches there.
 	// Without it the container's localhost is its own.
 	loopback bool
+	policy   roomette.NetworkPolicy // Outbound access, also for a preconfigured network.
 
 	// The rest is for a service of compose run. It has no flag of run.
 	files   []containerFile // Its configs and secrets that are not files of the host.
@@ -51,7 +52,8 @@ type runOptions struct {
 	// The service's part in the network of its project, where the other
 	// services reach it and its ports are published already. Without one
 	// the container has a network of its own.
-	network *roomette.Network
+	network         *roomette.Network
+	internalNetwork string // Name of an internal Compose network, empty for the shared project network.
 	// direct are the names that the host's proxy servers do not stand
 	// before: the other services.
 	direct []string
@@ -127,7 +129,7 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f.BoolVar(&o.readOnly, "read-only", false, "Mount the container's root file system read-only")
 	f.StringVar(&o.hostname, "hostname", "", "Host name of the container")
 	hosts := f.StringArray("add-host", nil, "Add HOST:IP to /etc/hosts, with host-gateway for the host itself (repeatable)")
-	network := f.String("network", "host", "Network of the container: host shares the host's localhost, private gives the container its own (also --net)")
+	network := f.String("network", "host", "Network mode (host shares localhost, private has its own, public-only allows public IPs, isolated blocks outbound access)")
 	f.StringVar(network, "net", "host", "Network of the container")
 	f.BoolVar(&o.init, "init", false, "Run an init process that forwards signals and reaps processes")
 	f.BoolVarP(&o.interactive, "interactive", "i", false, "Attach standard input")
@@ -191,8 +193,12 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	case "host":
 		o.loopback = true
 	case "private":
+	case "public-only":
+		o.policy = roomette.NetworkPublicOnly
+	case "isolated":
+		o.policy = roomette.NetworkIsolated
 	default:
-		return o, fmt.Errorf("invalid --network %q, expected host or private", *network)
+		return o, fmt.Errorf("invalid --network %q, expected host, private, public-only or isolated", *network)
 	}
 	if o.hostname != "" && (len(o.hostname) > 64 || !hostName.MatchString(o.hostname)) {
 		return o, fmt.Errorf("invalid --hostname %q", o.hostname)

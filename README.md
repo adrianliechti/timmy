@@ -4,7 +4,7 @@ Build and run Linux containers on macOS, Windows, and Linux from a single execut
 
 ## Quick start
 
-Install from this checkout with Go 1.26 or newer and put your Go bin directory on `PATH`.
+Install from this checkout with Go 1.27.4 or newer and put your Go bin directory on `PATH`.
 
 ```sh
 go install .
@@ -20,17 +20,26 @@ timmy run --rm myapp:dev
 
 Builds, runs, and pulls default to the platform of the host's processor, `linux/arm64` or `linux/amd64`: Roomette runs most of the code of its images as it is, and rewrites every instruction of the other's. A run or a pull of an image that has no variant for the host's platform takes the other's, which runs as well, and says so. Use `--arch amd64` or `--platform linux/amd64` to choose one. Containers run in the foreground and are removed on exit.
 
-A container shares the host's `localhost`, as one with the host's network does in Docker, for TCP and UDP, over `127.0.0.1` and `::1`. It reaches a server on port 4242 of the host at `http://localhost:4242`, and what it listens on is on the host's `localhost` at the same port, within about a second, also where it listens on its own loopback only. A port belongs to the side that listens on it: where both do, each side reaches its own, and a port that neither has is refused. For UDP the host has the ports that a program chose itself (below 32768).
+By default a container shares the host's `localhost`, as one with the host's network does in Docker, for TCP and UDP, over `127.0.0.1` and `::1`. It reaches a server on port 4242 of the host at `http://localhost:4242`, and what it listens on is on the host's `localhost` at the same port, within about a second, also where it listens on its own loopback only. A port belongs to the side that listens on it: where both do, each side reaches its own, and a port that neither has is refused. For UDP the host has the ports that a program chose itself (below 32768).
 
 ```sh
 timmy run --rm myapp:dev                   # its server on port 3000 is http://localhost:3000 on the host
 timmy run --rm -p 8080:80 nginx            # port 80 as http://localhost:8080, on all of the host's addresses
 timmy run --rm --network private myapp:dev # a localhost of its own
+timmy run --rm --network public-only myapp:dev
+timmy run --rm --network isolated --pull never myapp:dev
 ```
 
 `--publish` gives a container's port another port, or all addresses of the host. A port below 1024 that the host does not let timmy open stays the container's: publish it at another. `--network private` gives the container a `localhost` of its own: the host reaches only its published ports, and it reaches the host's loopback by a name that `--add-host NAME:host-gateway` gives it.
 
-Behind a company's proxy, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's addresses, and for a service of `compose run` the names of the other services, to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. `RUN` instructions trust them too. While a step runs, those that the image's bundle lacks are at its end (`/etc/ssl/certs/ca-certificates.crt`, or another distribution's bundle), and `NODE_EXTRA_CA_CERTS` names the bundle for Node.js unless the image sets it. Then they come out again: the bundle gets its content and time back, so the step's layer does not have it, and a copy of it that the step made, under a name with `.crt`, `.pem`, `.cer`, `cert`, or `bundle`, such as one for a `scratch` stage, loses them too. A step that remakes the bundle, with `update-ca-certificates` or by installing `ca-certificates`, has the image's alone for the rest of that step. Java's keystore and Python's `certifi` have roots of their own and get none. `timmy build --no-host-certificates` keeps them out of `RUN` steps; the builds of `timmy daemon` (`docker build`, `docker compose build`) always have them. Containers of `run`, `compose` and `timmy daemon` keep their images' own certificates.
+Use `--network` (also `--net`) to restrict outbound traffic from a running container.
+
+- `isolated` keeps the network interface and local services, blocks outbound forwarding and skips host DNS lookups.
+- `public-only` uses the host resolver with filtered address answers. Roomette blocks private and special-use destinations and addresses assigned to the host when the network starts. Public IPs routed internally over a VPN can still be reached.
+
+Both modes keep localhost private, block the host loopback aliases and skip automatic proxy variables. The container keeps proxy settings from the image and `--env`. Explicitly published ports still work. The policy applies to the container after image resolution. Use `--pull never` with an image you already have to avoid a registry pull.
+
+By default, builds and containers use the host's proxy servers: the host's `http_proxy`, `https_proxy`, `ftp_proxy`, and `all_proxy`, or where it sets none, the proxy servers of macOS's or Windows' network settings (an automatic configuration, PAC, is not read). Containers get them as variables in lower and upper case, below the image's and `--env`'s, and builds as BuildKit's predefined arguments, which images do not keep. A proxy on the host's loopback is reached at the host's address, and `no_proxy` adds the guest's and the host's addresses, and for a service of `compose run` the names of the other services, to the host's list. BuildKit also trusts the certificate authorities that the host trusts, such as a company's root for a proxy that inspects TLS, when it pulls images and fetches files: macOS's keychains, Windows' certificate stores, or on Linux the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` name or the distribution's bundle. `RUN` instructions trust them too. While a step runs, those that the image's bundle lacks are at its end (`/etc/ssl/certs/ca-certificates.crt`, or another distribution's bundle), and `NODE_EXTRA_CA_CERTS` names the bundle for Node.js unless the image sets it. Then they come out again: the bundle gets its content and time back, so the step's layer does not have it, and a copy of it that the step made, under a name with `.crt`, `.pem`, `.cer`, `cert`, or `bundle`, such as one for a `scratch` stage, loses them too. A step that remakes the bundle, with `update-ca-certificates` or by installing `ca-certificates`, has the image's alone for the rest of that step. Java's keystore and Python's `certifi` have roots of their own and get none. `timmy build --no-host-certificates` keeps them out of `RUN` steps; the builds of `timmy daemon` (`docker build`, `docker compose build`) always have them. Containers of `run`, `compose` and `timmy daemon` keep their images' own certificates.
 
 `--volume` and `--mount` mount a host directory or a named volume into the container, and `--tmpfs` a file system in memory. `--read-only` keeps the container from changing the files of its image, except below the volumes that the image declares. Each of those starts as a copy in memory of the image's files there. `--init` starts the command under tini, which passes signals on to it and reaps the processes that end. `--hostname` names the container, and `--add-host` adds a name to its `/etc/hosts`, where `host-gateway` is the host.
 
@@ -117,7 +126,7 @@ Press Ctrl-C to stop the services. Each gets its `stop_signal` and its `stop_gra
 
 `compose build`, `compose pull` and `compose images` build, pull and list the images of the services. `compose config` prints the Compose file as it is used. The files, `.env` and the options `--file`, `--project-name`, `--env-file` and `--profile` work as in Docker Compose.
 
-The services of a project are on a network of their own, as in Docker Compose. A service reaches another by its name, on any port, over TCP and UDP, and each has an address of its own, so several can use the same port. The host reaches a service through the ports that it publishes with `ports`, and nothing else of the project. A service reaches the host's loopback by a name that it gives it with `extra_hosts`, such as `host.docker.internal:host-gateway`. A service with `network_mode: host` is not on the project's network: it shares the host's `localhost`, as a container of `run` does.
+By default the services of a project share a network. A service reaches another by its name, on any port, over TCP and UDP, and each has an address of its own, so several can use the same port. The host reaches a service through the ports that it publishes with `ports`, and nothing else of the project. On the ordinary project network a service reaches the host's loopback by a name that it gives it with `extra_hosts`, such as `host.docker.internal:host-gateway`. A service with `network_mode: host` is not on the project's network: it shares the host's `localhost`, as a container of `run` does.
 
 ```yaml
 services:
@@ -164,7 +173,7 @@ One with `content`, or with the value of a variable named by `environment`, belo
 What differs from Docker Compose:
 
 - There is no detached mode, and no command to list, stop or enter the services of a running project.
-- A project has one network. `networks` and their options are not read, but for the aliases that a service has there, which are names of the service.
+- Each network marked `internal: true` gets its own isolated network and DNS. Its services can reach each other and publish ports. A guest has one interface, so `timmy compose run` rejects a service that joins an internal network alongside another network. Other networks still share the project's ordinary network. Timmy reads aliases and ignores other network options.
 - Health checks do not run. A service that waits for another to be healthy starts as soon as that one has started.
 - Each service runs once: `scale` and `deploy.replicas` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
 - A service's guest has its CPUs and its memory, and nothing to share them out or limit them further: reservations, `pids_limit`, `cpu_shares`, `mem_reservation` and the other settings of resources are ignored.
@@ -194,6 +203,8 @@ Press Ctrl-C to stop the daemon. Each container that runs gets its stop signal a
 Each container runs in a guest of its own, as one of `timmy run` does, and the guests run in the daemon's process. A container starts from its image's disk and keeps what it changes in a copy-on-write layer of its own below `containers` in the storage directory, with its log beside it: when it runs again, also with the next daemon, it has the files that it changed. A link to the image's disk beside them keeps that disk until the container is removed. `docker exec` and health checks run processes in the container's guest, beside its own. `--cpus` and `--memory`, and in Compose `cpus`, `mem_limit` and `deploy.resources.limits`, are its guest's CPUs and memory, as with `timmy run`: by default 1 CPU and 2 GiB, where a fraction of a CPU counts as a whole one. Images are timmy's: `docker pull`, `docker images` and `timmy image list` see the same ones, and the volumes are those of `timmy volume`.
 
 A network is one as a project of `timmy compose run` has: the containers on it reach each other by name, by alias and by their short ID, on any port, and the host reaches them through the ports that they publish. `bridge`, the default, is such a network, `host` shares the host's `localhost` as `timmy run` does, and `none` has no network at all.
+
+With `docker network create --internal NAME`, members can reach each other by name and expose explicitly published ports. The daemon blocks forwarding to the host and external networks, skips external DNS lookups and omits host proxy variables. This also applies to existing internal networks when the daemon restarts.
 
 `docker build` and the builds of `docker compose` run BuildKit in a guest of its own, of the size and with the cache of `timmy build`'s. It starts with the first build and stops two minutes after the last one, and `timmy build` with the same storage directory waits for it to stop. The image goes to timmy's images, and with `--push` the daemon pushes it from there with your credentials of `docker login`, also to a registry on the host's `localhost`.
 

@@ -36,10 +36,13 @@ func TestRunOptions(t *testing.T) {
 	if !o.loopback {
 		t.Fatal("a container without --network does not share the host's localhost")
 	}
-	for network, shared := range map[string]bool{"host": true, "private": false} {
+	for network, policy := range map[string]roomette.NetworkPolicy{
+		"host": roomette.NetworkDefault, "private": roomette.NetworkDefault,
+		"isolated": roomette.NetworkIsolated, "public-only": roomette.NetworkPublicOnly,
+	} {
 		for _, flag := range []string{"--network", "--net"} {
-			if o, err := parseRun([]string{flag, network, "app"}, io.Discard, "timmy"); err != nil || o.loopback != shared {
-				t.Errorf("%s %s: %v, %v", flag, network, o.loopback, err)
+			if o, err := parseRun([]string{flag, network, "app"}, io.Discard, "timmy"); err != nil || o.loopback != (network == "host") || o.policy != policy {
+				t.Errorf("%s %s: loopback %v, policy %v, %v", flag, network, o.loopback, o.policy, err)
 			}
 		}
 	}
@@ -95,6 +98,19 @@ func TestRunEnvironment(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) || !slices.Equal(spec.Process.Args, []string{"env", "-e"}) {
 		t.Fatalf("container process got env %q and args %q", got, spec.Process.Args)
+	}
+	for _, policy := range []roomette.NetworkPolicy{roomette.NetworkIsolated, roomette.NetworkPublicOnly} {
+		o.policy = policy
+		spec, err := containerSpec(c, o, imageAccounts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := spec.Process.Env
+		if !slices.Contains(env, "HTTP_PROXY=http://image.example") || slices.ContainsFunc(env, func(kv string) bool {
+			return strings.HasPrefix(kv, "http_proxy=") || strings.HasPrefix(strings.ToLower(kv), "no_proxy=")
+		}) {
+			t.Errorf("proxy variables with policy %d: %q", policy, env)
+		}
 	}
 	if env := containerEnv(nil, []string{"PATH", "TERM"}, true); len(env) != 0 {
 		t.Fatalf("explicitly unset defaults reappeared: %q", env)
@@ -420,5 +436,18 @@ func testGuestLocalhost(t *testing.T, tag string) {
 	stderr.Reset()
 	if err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), []string{"run", "--network", "private", tag, "/probe", "refused", address}); err != nil || stdout.String() != "refused at "+address+"\n" {
 		t.Fatalf("the host's server from a container with a network of its own: %q, %v: %s", &stdout, err, &stderr)
+	}
+	// A private network still reaches the host alias. Restricted ones
+	// reach neither the shared localhost nor the host alias.
+	_, port, _ := net.SplitHostPort(address)
+	alias := net.JoinHostPort(roomette.HostIP, port)
+	for _, mode := range []string{"isolated", "public-only"} {
+		stdout.Reset()
+		stderr.Reset()
+		args := []string{"run", "--network", mode, tag, "/probe", "refused", address, alias}
+		want := "refused at " + address + "\nrefused at " + alias + "\n"
+		if err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), args); err != nil || stdout.String() != want {
+			t.Fatalf("%s: %q, %v: %s", mode, &stdout, err, &stderr)
+		}
 	}
 }

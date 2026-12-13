@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
@@ -863,6 +864,21 @@ func TestDaemonNetworks(t *testing.T) {
 	td.must("DELETE", "/networks/app", nil, nil)
 	td.expect(http.StatusNotFound, "GET", "/networks/app", nil)
 
+	created = network.CreateResponse{}
+	td.must("POST", "/networks/create", network.CreateRequest{Name: "inside", Internal: true}, &created)
+	if created.Warning != "" {
+		t.Fatalf("internal network warning: %s", created.Warning)
+	}
+	td.must("GET", "/networks/inside", nil, &inspect)
+	if !inspect.Internal || inspect.ID != created.ID {
+		t.Fatalf("internal network: %+v", inspect)
+	}
+	td.create("local", container.Config{Cmd: []string{"echo"}}, container.HostConfig{NetworkMode: "inside"})
+	td.must("POST", "/containers/local/start", nil, nil)
+	if o := td.guests.last(); o.network == nil || o.loopback || o.offline || o.policy != roomette.NetworkIsolated {
+		t.Fatalf("internal network: %+v", o)
+	}
+
 	// The host's network, and the default one.
 	td.create("host", container.Config{Cmd: []string{"echo"}}, container.HostConfig{NetworkMode: "host"})
 	td.must("POST", "/containers/host/start", nil, nil)
@@ -1115,6 +1131,24 @@ func testGuestDaemon(t *testing.T, tag string) {
 	if stdout, stderr := td.logs(id); stdout != "guest input" || stderr != "separate stderr" {
 		t.Fatalf("logs: %q %q", stdout, stderr)
 	}
+
+	// On an internal network a real guest cannot use the host alias.
+	td.must("POST", "/networks/create", network.CreateRequest{Name: "inside", Internal: true}, nil)
+	local, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	_, port, _ := net.SplitHostPort(local.Addr().String())
+	alias := net.JoinHostPort(roomette.HostIP, port)
+	blocked := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "refused", alias}}, container.HostConfig{NetworkMode: "inside"})
+	td.must("POST", "/containers/"+blocked+"/start", nil, nil)
+	code := td.wait(blocked)
+	if stdout, stderr := td.logs(blocked); code != 0 || stdout != "refused at "+alias+"\n" {
+		t.Fatalf("internal network: exit %d, %q %q", code, stdout, stderr)
+	}
+	td.must("DELETE", "/containers/"+blocked, nil, nil)
+	td.must("DELETE", "/networks/inside", nil, nil)
 
 	server := td.create("", container.Config{
 		Image: tag, Cmd: []string{"/probe", "serve"}, ExposedPorts: network.PortSet{network.MustParsePort("8042/tcp"): {}},

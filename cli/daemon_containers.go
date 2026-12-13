@@ -545,7 +545,7 @@ func (c *daemonContainer) connectLocked(run *containerRun, o *runOptions) error 
 			return err
 		}
 		run.network, run.member = n, member
-		o.network = member.link
+		o.network, o.policy = member.link, n.policy()
 		own = member.link.IP()
 		o.direct = n.names(rec.ID)
 		ports, err := publishPorts(member.link, cfg, host)
