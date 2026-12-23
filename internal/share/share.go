@@ -45,7 +45,7 @@ type source struct {
 	// dir serves the shares that are open. While there are none it is
 	// closed, which removes the files that stood for the guests' sockets
 	// and FIFOs, and owners holds what it kept of owners.
-	dir    *virtiofs.Dir
+	dir    *directory
 	shares int
 	owners map[string]virtiofs.Owner
 }
@@ -108,7 +108,7 @@ func openDir(name string, info os.FileInfo, readonly bool) (*Share, error) {
 		sources[key] = src
 	}
 	if src.dir == nil {
-		dir, err := virtiofs.NewDir(name)
+		dir, err := newDirectory(name)
 		if err != nil {
 			return nil, err
 		}

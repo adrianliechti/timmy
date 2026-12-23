@@ -3,9 +3,12 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"net"
 )
+
+func dialPipe(context.Context, string) (net.Conn, error) { return nil, errors.ErrUnsupported }
 
 // listenPipe listens on a named pipe, which only Windows has.
 func listenPipe(string) (net.Listener, error) {

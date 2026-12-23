@@ -27,6 +27,8 @@ import (
 type runOptions struct {
 	interactive, tty    bool
 	readOnly, init      bool
+	privileged          bool
+	capAdd, capDrop     []string
 	image               string
 	pull, workdir, user string
 	entrypoint          []string // Replaces the image's entrypoint and command unless nil.
@@ -63,6 +65,7 @@ type runOptions struct {
 	stopGrace  time.Duration
 
 	// The rest is for a container of the daemon, which outlives a run.
+	daemon  *daemon          // Serves the API if the container mounts docker.sock.
 	dir     string           // Keeps its root file system's delta, and so its files, from one run to the next.
 	offline bool             // It has no network at all.
 	input   io.Reader        // Its standard input, which a Close of its own ends.
@@ -127,6 +130,9 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	mounts := f.StringArray("mount", nil, "Mount type=bind|volume|tmpfs,source=SOURCE,target=/CONTAINER_PATH[,readonly][,volume-nocopy] (repeatable)")
 	tmpfs := f.StringArray("tmpfs", nil, "Mount a tmpfs at /CONTAINER_PATH[:OPTIONS], noexec unless OPTIONS say exec (repeatable)")
 	f.BoolVar(&o.readOnly, "read-only", false, "Mount the container's root file system read-only")
+	f.BoolVar(&o.privileged, "privileged", false, "Grant full privileges inside this container's Linux guest")
+	f.StringSliceVar(&o.capAdd, "cap-add", nil, "Add a Linux capability in the guest, such as SYS_ADMIN, or ALL (repeatable)")
+	f.StringSliceVar(&o.capDrop, "cap-drop", nil, "Drop a Linux capability in the guest, or ALL (repeatable)")
 	f.StringVar(&o.hostname, "hostname", "", "Host name of the container")
 	hosts := f.StringArray("add-host", nil, "Add HOST:IP to /etc/hosts, with host-gateway for the host itself (repeatable)")
 	network := f.String("network", "host", "Network mode (host shares localhost, private has its own, public-only allows public IPs, isolated blocks outbound access)")
@@ -149,6 +155,9 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	}
 	if f.NArg() == 0 {
 		return o, errors.New("run requires an image")
+	}
+	if _, err := guestCapabilities(o.privileged, o.capAdd, o.capDrop); err != nil {
+		return o, err
 	}
 	if f.Changed("entrypoint") {
 		o.entrypoint = []string{}
@@ -383,8 +392,10 @@ func parseMount(s string) (volume, *tmpfsMount, error) {
 			return v, nil, fmt.Errorf("invalid --mount %q: a bind mount needs a source", s)
 		}
 		// Unlike --volume, which creates it, as Docker does.
-		if _, err := os.Stat(v.source); err != nil {
-			return v, nil, fmt.Errorf("bind source: %w", err)
+		if !dockerSocketSource(v.source) {
+			if _, err := os.Stat(v.source); err != nil {
+				return v, nil, fmt.Errorf("bind source: %w", err)
+			}
 		}
 	case "volume":
 		if !volumeName.MatchString(v.source) || !filepath.IsLocal(v.source) {
@@ -479,7 +490,7 @@ func parseVolume(s string) (volume, error) {
 		return v, errors.New("cannot mount a volume over the container root")
 	}
 	v.named = volumeName.MatchString(v.source) && filepath.IsLocal(v.source)
-	if !v.named && !filepath.IsAbs(v.source) && v.source != "." && v.source != ".." && !strings.HasPrefix(v.source, "."+string(os.PathSeparator)) && !strings.HasPrefix(v.source, ".."+string(os.PathSeparator)) && !strings.HasPrefix(v.source, "./") && !strings.HasPrefix(v.source, "../") {
+	if !v.named && !dockerSocketSource(v.source) && !filepath.IsAbs(v.source) && v.source != "." && v.source != ".." && !strings.HasPrefix(v.source, "."+string(os.PathSeparator)) && !strings.HasPrefix(v.source, ".."+string(os.PathSeparator)) && !strings.HasPrefix(v.source, "./") && !strings.HasPrefix(v.source, "../") {
 		return v, fmt.Errorf("invalid volume source %q, use a name or a host path", v.source)
 	}
 	return v, nil

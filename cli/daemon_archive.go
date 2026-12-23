@@ -46,6 +46,7 @@ func (d *daemon) withFiles(ctx context.Context, c *daemonContainer, fn func(gues
 			files := make(chan struct{})
 			c.files = files
 			ref, platform := c.rec.ImageID, c.rec.Platform
+			host, started := c.rec.HostConfig, !c.rec.State.StartedAt.IsZero()
 			c.mu.Unlock()
 			defer func() {
 				c.mu.Lock()
@@ -53,12 +54,24 @@ func (d *daemon) withFiles(ctx context.Context, c *daemonContainer, fn func(gues
 				close(files)
 				c.mu.Unlock()
 			}()
+			mounts, _, err := d.containerMounts(host)
+			if err != nil {
+				return err
+			}
+			// Temporary mounts and the API socket live only for a run.
+			volumes, _ := d.splitVolumes(mounts)
+			if started {
+				// An application may have deliberately emptied a volume.
+				for i := range volumes {
+					volumes[i].nocopy = true
+				}
+			}
 			_, img, err := d.localImage(ref, &platform)
 			if err != nil {
 				return err
 			}
 			cmd := Command{Name: d.cmd.Name, Stdout: io.Discard, Stderr: d.cmd.Stderr}
-			return cmd.containerFiles(ctx, d.state, img, c.dir, fn)
+			return cmd.containerFiles(ctx, d.state, img, c.dir, volumes, host.ReadonlyRootfs, fn)
 		}
 		// The container starts or stops, or another request has its files.
 		wait := c.changed
@@ -87,10 +100,26 @@ func archivePath(r *http.Request) (string, error) {
 	return p, nil
 }
 
+// Split off the entry that tar and stat must not dereference. Docker uses
+// a trailing /. to copy a directory's contents without the directory.
+func archiveEntry(p string) (dir, name string) {
+	clean := path.Clean(p)
+	if clean == "/" || strings.HasSuffix(p, "/.") {
+		return clean, "."
+	}
+	return path.Split(clean)
+}
+
+// Resolve absolute links in the container, including links to a volume.
+func archiveDir(dir string) string {
+	return fmt.Sprintf(`. /run/kw-lower/timmy-path && container_path "$TIMMY_ROOT" %s && cd "$TIMMY_ROOT/$resolved" || exit 44; `, shQuote(dir))
+}
+
 // statPath asks the guest about a path of the container.
 func statPath(r *http.Request, guest guestExecer, p string) (pathStat, error) {
 	var out strings.Builder
-	script := fmt.Sprintf(`cd "$TIMMY_ROOT" && f=.%s && [ -e "$f" -o -L "$f" ] || exit 44; stat -c '%%s %%f %%Y' "$f"; readlink "$f" || true`, shQuote(p))
+	dir, name := archiveEntry(p)
+	script := archiveDir(dir) + fmt.Sprintf(`f=./%s; stat -c '%%s %%f %%Y' "$f" || exit 44; readlink -n "$f" || true`, shQuote(name))
 	code, err := guest.exec(r.Context(), guestProcess{command: script, stdout: &out})
 	if err != nil {
 		return pathStat{}, err
@@ -101,8 +130,8 @@ func statPath(r *http.Request, guest guestExecer, p string) (pathStat, error) {
 	if code != 0 {
 		return pathStat{}, fmt.Errorf("stat %s: exit status %d", p, code)
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	fields := strings.Fields(lines[0])
+	line, target, _ := strings.Cut(out.String(), "\n")
+	fields := strings.Fields(line)
 	if len(fields) != 3 {
 		return pathStat{}, fmt.Errorf("stat %s: %q", p, out.String())
 	}
@@ -116,11 +145,7 @@ func statPath(r *http.Request, guest guestExecer, p string) (pathStat, error) {
 	case 0120000:
 		mode |= os.ModeSymlink
 	}
-	s := pathStat{Name: path.Base(p), Size: size, Mode: mode, Mtime: time.Unix(mtime, 0)}
-	if len(lines) > 1 {
-		s.LinkTarget = lines[1]
-	}
-	return s, nil
+	return pathStat{Name: path.Base(p), Size: size, Mode: mode, Mtime: time.Unix(mtime, 0), LinkTarget: target}, nil
 }
 
 func setPathStat(w http.ResponseWriter, s pathStat) {
@@ -163,12 +188,9 @@ func (d *daemon) getArchive(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		setPathStat(w, s)
-		dir, name := path.Split(path.Clean(p))
-		if name == "" {
-			dir, name = "/", "."
-		}
+		dir, name := archiveEntry(p)
 		out := &lazyHeader{w: w, contentType: "application/x-tar"}
-		script := fmt.Sprintf(`cd "$TIMMY_ROOT" && tar --numeric-owner -c -C .%s %s`, shQuote(dir), shQuote(name))
+		script := archiveDir(dir) + "tar --numeric-owner -c -- " + shQuote(name)
 		var errors strings.Builder
 		code, err := guest.exec(r.Context(), guestProcess{command: script, stdout: out, stderr: &errors})
 		if err == nil && code != 0 {
@@ -192,7 +214,7 @@ func (d *daemon) putArchive(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return d.withFiles(r.Context(), c, func(guest guestExecer) error {
-		script := fmt.Sprintf(`cd "$TIMMY_ROOT" && f=.%s && { [ -d "$f" ] || exit 44; } && tar --numeric-owner -x -C "$f"`, shQuote(p))
+		script := archiveDir(p) + "tar --numeric-owner -x"
 		var errors strings.Builder
 		code, err := guest.exec(r.Context(), guestProcess{command: script, stdin: r.Body, stderr: &errors})
 		if err != nil {

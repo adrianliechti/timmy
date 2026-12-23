@@ -25,6 +25,35 @@ func main() {
 	switch os.Args[1] {
 	case "child":
 		check(os.WriteFile("/verified", []byte(runtime.GOARCH), 0644))
+	case "mount":
+		check(os.Mkdir("/mnt", 0755))
+		err := syscall.Mount("tmpfs", "/mnt", "tmpfs", 0, "")
+		if err == syscall.EPERM {
+			fmt.Println("denied")
+			return
+		}
+		check(err)
+		check(syscall.Unmount("/mnt", 0))
+		fmt.Println("mounted")
+	case "socket":
+		for _, socket := range os.Args[2:] {
+			c, err := net.DialTimeout("unix", socket, 5*time.Second)
+			check(err)
+			check(c.SetDeadline(time.Now().Add(10 * time.Second)))
+			_, err = io.WriteString(c, "GET /containers/socket-test/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+			check(err)
+			reply, err := io.ReadAll(c)
+			check(err)
+			c.Close()
+			if !strings.HasPrefix(string(reply), "HTTP/1.1 200 ") || !strings.Contains(string(reply), `"Name":"/socket-test"`) {
+				panic(string(reply))
+			}
+			fmt.Println(socket)
+		}
+	case "volume":
+		check(os.WriteFile("/volume/from-guest", []byte("named"), 0644))
+		check(os.WriteFile("/volume/bind/file", []byte("bind"), 0644))
+		check(os.Symlink("/volume", "/alias"))
 	case "mounts":
 		data, err := os.ReadFile("/input")
 		check(err)

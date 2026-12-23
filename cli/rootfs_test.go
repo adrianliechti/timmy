@@ -371,6 +371,16 @@ func TestGuestRootfs(t *testing.T) {
 		t.Error("ran as a user that the image does not have")
 	}
 
+	// A guest makes and follows links on both kinds of mount. A later
+	// guest follows the same links through read-only shares.
+	bind := t.TempDir()
+	for _, step := range []struct{ op, mode string }{{"make", ""}, {"read", ":ro"}} {
+		got := run("-v", "links:/vol"+step.mode, "-v", bind+":/bind"+step.mode, tag, "/probe", "links", step.op, "/vol", "/bind")
+		if got != "/vol: ok, one file, missing\n/bind: ok, one file, missing\n" {
+			t.Fatalf("%s links: %s", step.op, got)
+		}
+	}
+
 	// An empty volume gets the image's files, once, also when two
 	// containers mount it at once, and also when it is read-only.
 	files := []string{tag, "/probe", "files", "/var/site/.", "/var/site/index.html", "/var/site/same", "/var/site/locked", "/var/site/locked/file", "/var/site/abs", "/var/site/null"}

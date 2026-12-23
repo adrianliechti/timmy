@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adrianliechti/timmy/internal/share"
 	"github.com/gofrs/flock"
 )
 
@@ -166,7 +167,7 @@ func copyImageDir(archive io.Reader, dst *os.Root, own func(name string, uid, gi
 			}
 			copied[rel] = true
 		case tar.TypeSymlink:
-			if err := dst.Symlink(h.Linkname, local); err != nil {
+			if err := share.Symlink(dst, h.Linkname, local); err != nil {
 				return err
 			}
 		case tar.TypeLink:

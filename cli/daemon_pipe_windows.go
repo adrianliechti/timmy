@@ -1,12 +1,17 @@
 package cli
 
 import (
+	"context"
 	"net"
 	"os/user"
 	"strings"
 
 	"github.com/Microsoft/go-winio"
 )
+
+func dialPipe(ctx context.Context, path string) (net.Conn, error) {
+	return winio.DialPipeContext(ctx, strings.ReplaceAll(path, "/", `\`))
+}
 
 // listenPipe listens on a named pipe, as Docker Desktop's
 // npipe:////./pipe/docker_engine. Only the user who runs the daemon may

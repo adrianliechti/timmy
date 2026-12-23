@@ -1,20 +1,13 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"unsafe"
 
-	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
-
-func dialPipe(ctx context.Context, path string) (net.Conn, error) {
-	return winio.DialPipeContext(ctx, strings.ReplaceAll(path, "/", `\`))
-}
 
 // fileAllAccess is FILE_ALL_ACCESS, the access that SDDL calls FA.
 const fileAllAccess = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff

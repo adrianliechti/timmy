@@ -17,8 +17,10 @@ ARG DEBIAN_SNAPSHOT=20261130T000000Z
 
 # The guest scripts are bash's, and GNU tar unpacks image file systems. run
 # --init mounts the static tini into the container, where it runs with
-# whatever libraries the image has or lacks. The rest is what they need.
+# whatever libraries the image has or lacks. socat connects docker.sock to
+# the host over the guest's vsock. The rest is what they need.
 ARG APK_PACKAGES="bash=5.3.9-r1 tar=1.35-r5 tini-static=0.19.0-r3 \
+    socat=1.8.1.3-r0 \
     acl-libs=2.3.2-r1 libncursesw=6.6_p20260516-r0 ncurses-terminfo-base=6.6_p20260516-r0 readline=8.3.3-r1"
 
 # 2026-01-01, the time of every file of the image.
@@ -51,7 +53,7 @@ COPY --from=binaries /out/ /usr/local/bin/
 # the root on the data disk under the name in kw-distro, and notes there
 # when kw-image changes.
 RUN echo loop >/usr/lib/kw-distro && \
-    echo alpine-3.24.4-buildkit-0.32.2-crun-1.31-tini >/usr/lib/kw-image
+    echo alpine-3.24.4-buildkit-0.32.2-crun-1.31-tini-socat >/usr/lib/kw-image
 
 # mkfs.erofs reads the root in place, with its owners and modes. The image
 # is not compressed: the guest's kernel reads it as it is, and timmy keeps

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1116,6 +1117,38 @@ func testGuestDaemon(t *testing.T, tag string) {
 		t.Fatalf("pull: %s", pulled)
 	}
 
+	for _, tc := range []struct {
+		host container.HostConfig
+		want string
+	}{
+		{container.HostConfig{}, "denied\n"},
+		{container.HostConfig{CapAdd: []string{"SYS_ADMIN"}}, "mounted\n"},
+		{container.HostConfig{Privileged: true}, "mounted\n"},
+	} {
+		id := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "mount"}}, tc.host)
+		td.must("POST", "/containers/"+id+"/start", nil, nil)
+		code := td.wait(id)
+		if stdout, stderr := td.logs(id); code != 0 || stdout != tc.want {
+			t.Fatalf("mount: exit %d, %q %q, want %q", code, stdout, stderr, tc.want)
+		}
+		td.must("DELETE", "/containers/"+id, nil, nil)
+	}
+
+	// Query this very daemon from a non-root user with no network. Both
+	// styles of bind work, also at a second path and with a read-only bind.
+	socket := td.create("socket-test", container.Config{
+		Image: tag, User: "123:456", Cmd: []string{"/probe", "socket", "/var/run/docker.sock", "/api"},
+	}, container.HostConfig{
+		Binds:  []string{"/var/run/docker.sock:/var/run/docker.sock:ro"},
+		Mounts: []mount.Mount{{Type: mount.TypeBind, Source: "//var/run/docker.sock", Target: "/api"}},
+	})
+	td.must("POST", "/containers/"+socket+"/start", nil, nil)
+	socketCode := td.wait(socket)
+	if stdout, stderr := td.logs(socket); socketCode != 0 || stdout != "/var/run/docker.sock\n/api\n" {
+		t.Fatalf("Docker socket: exit %d, %q %q", socketCode, stdout, stderr)
+	}
+	td.must("DELETE", "/containers/"+socket, nil, nil)
+
 	id := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "echo-input"}, OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true}, container.HostConfig{})
 	defer func() { td.call("DELETE", "/containers/"+id+"?force=1", nil, nil) }()
 	conn, r := td.hijack("/containers/"+id+"/attach?stream=1&stdin=1&stdout=1&stderr=1", nil)
@@ -1225,6 +1258,8 @@ func testGuestDaemon(t *testing.T, tag string) {
 		t.Fatalf("stopped: %+v %+v", c.State, c.State.Health)
 	}
 
+	testGuestVolumeArchive(t, td, tag)
+
 	// docker cp works with the files of a container that does not run, and
 	// they stay from one run to the next, and from one daemon to the next.
 	kept := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "keep"}}, container.HostConfig{})
@@ -1284,4 +1319,55 @@ func testGuestDaemon(t *testing.T, tag string) {
 	td = newTestDaemon(t, os.Getenv("TIMMY_HOME"))
 	td.d.run = td.d.runGuest
 	run("hello\nrun\nrun\nrun\n")
+}
+
+func testGuestVolumeArchive(t *testing.T, td *testDaemon, tag string) {
+	bind := t.TempDir()
+	input := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(input, []byte("input"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// List the child first. Both the run and the file access guest must
+	// mount its parent before it. The socket needs no relay after exit.
+	id := td.create("", container.Config{Image: tag, Cmd: []string{"/probe", "volume"}}, container.HostConfig{
+		Binds:  []string{bind + ":/volume/bind", "archive:/volume", "/var/run/docker.sock:/var/run/docker.sock"},
+		Mounts: []mount.Mount{{Type: mount.TypeBind, Source: input, Target: "/input", ReadOnly: true}},
+	})
+	defer func() { td.call("DELETE", "/containers/"+id+"?force=1", nil, nil) }()
+	archive := "/containers/" + id + "/archive?path="
+	td.must("POST", "/containers/"+id+"/start", nil, nil)
+	if code := td.wait(id); code != 0 {
+		_, stderr := td.logs(id)
+		t.Fatalf("volume: exit %d, %s", code, stderr)
+	}
+	td.expect(http.StatusOK, "HEAD", archive+"/alias/from-guest", nil)
+	for path, want := range map[string]map[string]string{
+		"/volume/from-guest": {"from-guest": "named"},
+		"/alias/.":           {"./from-guest": "named", "./bind/file": "bind"},
+		"/input":             {"input": "input"},
+	} {
+		resp := td.send("GET", archive+path, nil, nil)
+		tr := tar.NewReader(resp.Body)
+		got := map[string]string{}
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("copy %s: %v (%s)", path, err, resp.Status)
+			}
+			if h.Typeflag == tar.TypeReg {
+				data, err := io.ReadAll(tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got[h.Name] = string(data)
+			}
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !maps.Equal(got, want) {
+			t.Fatalf("copy %s: %s, %v, want %v", path, resp.Status, got, want)
+		}
+	}
 }

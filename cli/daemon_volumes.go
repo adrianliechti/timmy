@@ -67,7 +67,7 @@ func (d *daemon) volumeUsers(name string) []string {
 	var users []string
 	for _, c := range d.containerList() {
 		c.mu.Lock()
-		volumes, _, _ := containerMounts(c.rec.HostConfig, d.volumesDir())
+		volumes, _, _ := d.containerMounts(c.rec.HostConfig)
 		for _, v := range volumes {
 			if v.named && v.source == name {
 				users = append(users, c.rec.ID)

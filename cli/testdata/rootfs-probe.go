@@ -82,6 +82,25 @@ func main() {
 		groups, err := os.Getgroups()
 		check(err)
 		fmt.Println(os.Getuid(), os.Getgid(), groups)
+	case "links":
+		for _, dir := range os.Args[3:] {
+			check(os.Chdir(dir))
+			if os.Args[2] == "make" {
+				check(os.Mkdir("lib", 0755))
+				check(os.WriteFile("lib/a", []byte("ok"), 0644))
+				check(os.Symlink("lib", "lib64"))
+				check(os.Symlink("lib64/a", "l"))
+				check(os.Symlink("/hard1", "absolute"))
+				check(os.Symlink("missing", "dangling"))
+			}
+			local, err := os.ReadFile("l")
+			check(err)
+			absolute, err := os.ReadFile("absolute")
+			check(err)
+			dangling, err := os.Readlink("dangling")
+			check(err)
+			fmt.Printf("%s: %s, %s, %s\n", dir, local, absolute, dangling)
+		}
 	case "read-only":
 		err := os.WriteFile("/new", nil, 0644)
 		fmt.Println("write to a read-only root:", err)

@@ -2,12 +2,6 @@
 
 package cli
 
-import (
-	"context"
-	"errors"
-	"net"
-)
-
-func dialPipe(context.Context, string) (net.Conn, error) { return nil, errors.ErrUnsupported }
+import "net"
 
 func pipePrivate(net.Conn) error { return nil }

@@ -48,6 +48,12 @@ timmy run --rm --read-only --tmpfs /tmp --mount type=bind,source=.,target=/src,r
 timmy run --rm --init --add-host api:host-gateway myapp:dev
 ```
 
+`--cap-add` and `--cap-drop` change the Linux capabilities of the container in its own guest. They accept names with or without `CAP_` and the special name `ALL`. For example, `--cap-add SYS_ADMIN` lets root mount a file system. `--privileged` grants all capabilities and makes the guest's system and cgroup file systems writable. Use it only with trusted images. The host user needs no extra privileges and the container gets no host devices.
+
+```sh
+timmy run --rm --cap-add SYS_ADMIN alpine:3.22 sh -c 'mount -t tmpfs none /mnt && df /mnt'
+```
+
 ## CPUs and memory
 
 Every container and every build has a guest of its own. A container's has 1 CPU and 2 GiB of memory, and a build's half of the host's CPUs, at least 2 and at most 16, and 4 GiB. `--cpus` and `--memory` of `run` and `build` give it others: 1 to 16 CPUs, where a fraction counts as a whole CPU, and 64 MiB to 128 GiB.
@@ -109,6 +115,12 @@ timmy volume delete data
 As in Docker, a container that mounts an empty volume first fills it with what the image has at that path. Those files keep their owners for as long as `timmy` runs, as the files that a container gives an owner do. `-v data:/path:nocopy`, `--mount type=volume,…,volume-nocopy` and `nocopy` in a Compose file leave the volume empty.
 
 A mount, of a volume or of a host directory, is a virtio-fs share: the container works on the host's files themselves. What a host program or another container changes shows up within a second. File locks hold among the processes of one container, not between containers. FIFOs and Unix sockets that a container makes in a mount work for its own processes, and the host has an empty file for each until the last container that uses the directory has stopped.
+
+On Windows, Timmy tries to create a native symbolic link first. If the account lacks that privilege, it stores the link as a [WSL LX symlink](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/c8e77b37-3909-4fe6-a4ea-2b9d423b1ee4) on NTFS. This works in named volumes and mounted directories without Administrator rights or Developer Mode. The guest follows the link, including after a restart. [Native Windows programs generally cannot follow LX links](https://blog.trailofbits.com/2024/02/12/why-windows-cant-follow-wsl-symlinks/).
+
+```sh
+timmy run --rm -v data:/v alpine:3.22 sh -c 'cd /v && touch a && ln -s a l && ls -l l'
+```
 
 `volume delete` takes names or `--all`, and `volume prune` deletes every volume that no running container uses. Neither deletes a volume while a container uses it.
 
@@ -175,13 +187,13 @@ What differs from Docker Compose:
 - There is no detached mode, and no command to list, stop or enter the services of a running project.
 - Each network marked `internal: true` gets its own isolated network and DNS. Its services can reach each other and publish ports. A guest has one interface, so `timmy compose run` rejects a service that joins an internal network alongside another network. Other networks still share the project's ordinary network. Timmy reads aliases and ignores other network options.
 - Health checks do not run. A service that waits for another to be healthy starts as soon as that one has started.
-- Each service runs once: `scale` and `deploy.replicas` are ignored, as are `privileged`, `cap_add`, `devices` and a `network_mode` other than `host`.
+- Each service runs once. Timmy ignores `scale`, `deploy.replicas`, `devices` and a `network_mode` other than `host`.
 - A service's guest has its CPUs and its memory, and nothing to share them out or limit them further: reservations, `pids_limit`, `cpu_shares`, `mem_reservation` and the other settings of resources are ignored.
 - A config or secret that is `external` or has a driver is an error, and the `secrets` of a build are ignored.
 
 A service's guest has the CPUs and the memory of its `cpus` and `mem_limit`, or of `deploy.resources.limits`, and otherwise those of a container of `run`. A service that names no `platform` runs the host's, and an image that has none for it the other's, as `run` does; one that is built is built for the host's. The builds of `compose run` and `compose build` have the builder of `timmy build`, whose CPUs and memory `compose build --cpus` and `--memory` set.
 
-`init`, `read_only` and `tmpfs` work as `--init`, `--read-only` and `--tmpfs` of `run` do, and so does a volume of type `tmpfs`. A volume without a source is part of the container's own file system. When the service is `read_only`, it is a copy in memory of the image's files there, which the service can change.
+Services accept `privileged`, `cap_add` and `cap_drop` with the same scope as in `timmy run`. `init`, `read_only` and `tmpfs` work as `--init`, `--read-only` and `--tmpfs` of `run` do, and so does a volume of type `tmpfs`. A volume without a source is part of the container's own file system. When the service is `read_only`, it is a copy in memory of the image's files there, which the service can change.
 
 Named volumes are [volumes](#volumes) named after the project and the volume, such as `myapp_data`. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
 
@@ -208,22 +220,39 @@ With `docker network create --internal NAME`, members can reach each other by na
 
 `docker build` and the builds of `docker compose` run BuildKit in a guest of its own, of the size and with the cache of `timmy build`'s. It starts with the first build and stops two minutes after the last one, and `timmy build` with the same storage directory waits for it to stop. The image goes to timmy's images, and with `--push` the daemon pushes it from there with your credentials of `docker login`, also to a registry on the host's `localhost`.
 
+Buildx can also run its own BuildKit container with the `docker-container` driver. Its privileges apply inside that builder's guest.
+
+```sh
+docker buildx create --name builder --driver docker-container
+docker buildx build --builder builder --load -t myapp:dev .
+docker buildx rm builder
+```
+
+To let a container use Timmy's API, bind `/var/run/docker.sock` on any host, including Windows. Timmy creates a Unix socket in the guest and forwards it over vsock to the daemon. Clients can also specify the daemon's own Unix socket or named pipe as the source. For a standalone `timmy run` or `timmy compose run`, start `timmy daemon` at its default endpoint first.
+
+```sh
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock docker:cli docker ps
+```
+
+**Only give the socket to trusted containers.** Even with `:ro` or `--network none`, a client can control the daemon and start other containers with access to your files. If Testcontainers selects a different socket path for Ryuk, set `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`.
+
+`docker cp` can read files in named volumes and bind mounts after a container exits. Each request starts a temporary guest with the container's files and persistent mounts. The container waits for the copy to finish before starting. Temporary file systems and the API socket exist only while it runs.
+
 These work with `docker` 29 and `docker compose` 5:
 
-- `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `wait`, `attach`, `logs`, `exec`, `ps` and its filters, `inspect`, `top`, `port`, `rename`, `cp`, `update` of the restart policy, CPUs and memory, and `container prune`. `run` with `-i`, `-t`, `-d`, `--rm`, `-e`, `-w`, `-u`, `--entrypoint`, `--name`, `--hostname`, `--add-host`, `-p`, `-P`, `-v`, `--mount`, `--tmpfs`, `--read-only`, `--init`, `--cpus`, `--memory`, `--restart`, `--stop-signal`, `--stop-timeout`, `--health-cmd` and the other options of health checks, `--network`, `--network-alias` and `--platform`.
+- `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `wait`, `attach`, `logs`, `exec`, `ps` and its filters, `inspect`, `top`, `port`, `rename`, `cp`, `update` of the restart policy, CPUs and memory, and `container prune`. `run` with `-i`, `-t`, `-d`, `--rm`, `-e`, `-w`, `-u`, `--entrypoint`, `--name`, `--hostname`, `--add-host`, `-p`, `-P`, `-v`, `--mount`, `--tmpfs`, `--read-only`, `--init`, `--privileged`, `--cap-add`, `--cap-drop`, `--cpus`, `--memory`, `--restart`, `--stop-signal`, `--stop-timeout`, `--health-cmd` and the other options of health checks, `--network`, `--network-alias` and `--platform`.
 - `pull`, `push`, `login`, `images`, `image inspect`, `history`, `tag`, `rmi`, `image prune`, `save`, `load`, `build` and `buildx build` with `--push`, `--output` and `--platform`.
 - `volume` and `network` with `create`, `ls`, `inspect`, `rm` and `prune`, and `network connect` and `disconnect`.
 - `version`, `info`, `events`, `system df` and `context`.
 - `compose up` with `-d`, `--build` and `--wait`, `depends_on` with `service_healthy`, and `compose down`, `ps`, `logs`, `exec`, `run`, `stop`, `start`, `restart` and `build`.
-- Testcontainers for Go, with `TESTCONTAINERS_RYUK_DISABLED=true`, and `devcontainer up` and `exec` of the Dev Containers CLI.
+- Testcontainers for Go with Ryuk enabled, and `devcontainer up` and `exec` of the Dev Containers CLI.
 
 What differs from Docker:
 
 - A container is on one network: of those it has, the one of highest `gw_priority`, then one other than `bridge`, then the first by name. A container that runs is neither connected to a network nor disconnected from one.
-- Containers share nothing but networks and volumes: `--network container:NAME` is refused, and `--pid`, `--ipc`, `--device`, `--privileged` and `--cap-add` are ignored. A Unix socket of the host, such as the daemon's own, cannot be mounted into a container, so Testcontainers' Ryuk does not start.
+- Timmy refuses `--network container:NAME` and ignores `--pid`, `--ipc` and `--device`. Only the Timmy API socket can be forwarded into a container. Other host sockets are unsupported.
 - `pause`, `unpause`, `commit`, `export`, `import`, `diff`, `search`, plugins and swarm mode, with its services, stacks, secrets and configs, are not supported.
 - A build's `FROM` images come from their registries: an image that is only among timmy's images, built or loaded, is not a base for another build. The legacy builder, `DOCKER_BUILDKIT=0`, is not supported, and `builder prune` frees nothing.
-- `docker cp` with a container that does not run starts a guest of its own for each request, which takes about a quarter of a second, and a start of the container waits for it. That guest has the container's files, but not its volumes.
 - `docker stats` reports the CPUs and the memory of the guest, and no usage. The process IDs of `top` are those in the guest.
 - On Windows the daemon listens on its named pipe, which no Docker client has been tried with yet.
 - Logs have one driver, timmy's: a file of up to 16 MB, or the `max-size` of `--log-opt`, and the one before it. Other drivers and options are ignored. Events are kept in memory, the last thousand.

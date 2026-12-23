@@ -136,9 +136,9 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		s.out = Command{Name: cmd.Name, Stdin: cmd.Stdin, Stdout: run.log.writer(name, i, false), Stderr: run.log.writer(name, i, true)}
 		ignoring := unsupportedResources(s.config)
 		maps.Copy(ignoring, map[string]bool{
-			"cap_add": len(s.config.CapAdd) > 0, "devices": len(s.config.Devices) > 0,
-			"network_mode": !slices.Contains([]string{"", "bridge", "host"}, s.config.NetworkMode), "privileged": s.config.Privileged,
-			"scale": s.config.GetScale() > 1,
+			"devices":      len(s.config.Devices) > 0,
+			"network_mode": !slices.Contains([]string{"", "bridge", "host"}, s.config.NetworkMode),
+			"scale":        s.config.GetScale() > 1,
 		})
 		if ignored := unsupported(ignoring); ignored != "" {
 			fmt.Fprintf(cmd.Stderr, "Service %s: ignoring %s\n", name, ignored)
@@ -221,6 +221,10 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 		workdir: s.WorkingDir, user: s.User, command: s.Command,
 		hostname: cmp.Or(s.Hostname, s.Name), stopSignal: s.StopSignal,
 		init: s.Init != nil && *s.Init, readOnly: s.ReadOnly,
+		privileged: s.Privileged, capAdd: s.CapAdd, capDrop: s.CapDrop,
+	}
+	if _, err := guestCapabilities(o.privileged, o.capAdd, o.capDrop); err != nil {
+		return o, nil, err
 	}
 	for name := range s.Networks {
 		if project.Networks[name].Internal {

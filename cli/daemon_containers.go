@@ -64,6 +64,7 @@ func (g *liveGuest) user(name string) (specs.User, error) { return g.accounts.us
 // runGuest is the daemon's guestRunner: a guest of Roomette's.
 func (d *daemon) runGuest(ctx context.Context, o runOptions, stdout, stderr io.Writer, started func(runningGuest)) error {
 	var guest liveGuest
+	o.daemon = d
 	o.attach = func(services *guestServices, spec *specs.Spec, accounts imageAccounts) {
 		guest = liveGuest{services, spec, accounts}
 	}
@@ -345,6 +346,7 @@ func (c *daemonContainer) prepareLocked() (*containerRun, runOptions, error) {
 		image: rec.ImageID, pull: "never", platform: rec.Platform, tty: cfg.Tty,
 		user: cfg.User, workdir: cfg.WorkingDir, command: cfg.Cmd, entrypoint: cfg.Entrypoint,
 		readOnly: host.ReadonlyRootfs, init: host.Init != nil && *host.Init,
+		privileged: host.Privileged, capAdd: host.CapAdd, capDrop: host.CapDrop,
 		hostname: cfg.Hostname, stopSignal: cfg.StopSignal, dir: c.dir,
 	}
 	if o.entrypoint == nil {
@@ -359,7 +361,7 @@ func (c *daemonContainer) prepareLocked() (*containerRun, runOptions, error) {
 	if o.size, err = hostConfigSize(host); err != nil {
 		return nil, o, badRequest("%v", err)
 	}
-	if o.volumes, o.tmpfs, err = containerMounts(host, c.d.volumesDir()); err != nil {
+	if o.volumes, o.tmpfs, err = c.d.containerMounts(host); err != nil {
 		return nil, o, err
 	}
 	if host.ConsoleSize[0] > 0 && host.ConsoleSize[1] > 0 {
@@ -400,7 +402,7 @@ func hostConfigSize(host *container.HostConfig) (guestSize, error) {
 
 // containerMounts translates the binds and mounts of a container into the
 // volumes and file systems in memory of a run.
-func containerMounts(host *container.HostConfig, volumes string) ([]volume, []tmpfsMount, error) {
+func (d *daemon) containerMounts(host *container.HostConfig) ([]volume, []tmpfsMount, error) {
 	var vs []volume
 	var ts []tmpfsMount
 	targets := map[string]bool{}
@@ -428,8 +430,8 @@ func containerMounts(host *container.HostConfig, volumes string) ([]volume, []tm
 		}
 		switch m.Type {
 		case mount.TypeBind:
-			if _, err := os.Stat(m.Source); err != nil {
-				if m.BindOptions == nil || !m.BindOptions.CreateMountpoint {
+			if !d.isDockerSocket(m.Source) && (m.BindOptions == nil || !m.BindOptions.CreateMountpoint) {
+				if _, err := os.Stat(m.Source); err != nil {
 					return nil, nil, badRequest("invalid mount config for type \"bind\": bind source path does not exist: %s", m.Source)
 				}
 			}

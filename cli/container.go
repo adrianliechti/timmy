@@ -150,7 +150,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		})
 		defer release()
 	}
-	files := initFiles()
+	files := containerInitFiles()
 	var setup strings.Builder
 	if o.offline {
 		// A guest without a network has no servers of names either, but
@@ -166,7 +166,14 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	mountFiles(o.files, files, spec, &setup)
-	if err = services.mountVolumes(state, o.volumes, spec, &setup); err != nil {
+	volumes, socketsToMount := o.daemon.splitVolumes(o.volumes)
+	var relay string
+	if len(socketsToMount) > 0 {
+		if relay, err = services.mountDockerSocket(state, o.daemon, socketsToMount, spec); err != nil {
+			return err
+		}
+	}
+	if err = services.mountVolumes(state, volumes, spec, &setup); err != nil {
 		return err
 	}
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
@@ -181,10 +188,9 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	files["timmy-spec"] = data
 	files["timmy-container"] = []byte("set -eu\n" + setup.String() + containerScript)
-	files["timmy-exec"] = []byte(execScript)
 	// The script runs with its streams to the host open, as the file
 	// descriptors that it uses them by.
-	files["timmy-job"] = []byte("exec kwbox vsock open " + strings.Join(services.streams, " ") + " -- /bin/bash /run/kw-lower/timmy-container\n")
+	files["timmy-job"] = []byte(relay + "exec kwbox vsock open " + strings.Join(services.streams, " ") + " -- /bin/bash /run/kw-lower/timmy-container\n")
 	log, err := os.Create(filepath.Join(tmp, "boot.log"))
 	if err != nil {
 		return err
@@ -285,11 +291,13 @@ func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Sp
 	if err != nil {
 		return nil, err
 	}
-	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"}
-	capabilities := &specs.LinuxCapabilities{Bounding: caps}
-	if id.UID == 0 {
-		capabilities.Effective = caps
-		capabilities.Permitted = caps
+	caps, err := guestCapabilities(o.privileged, o.capAdd, o.capDrop)
+	if err != nil {
+		return nil, err
+	}
+	sysfs := []string{"nosuid", "noexec", "nodev"}
+	if !o.privileged {
+		sysfs = append(sysfs, "ro")
 	}
 	// A restricted container gets only proxies explicitly set in the
 	// image or by its caller. The host's proxy may be on its loopback.
@@ -303,15 +311,15 @@ func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Sp
 		Hostname: cmp.Or(o.hostname, "timmy"),
 		Process: &specs.Process{
 			Args: args, Env: containerEnv(env, o.env, o.tty), Cwd: working, User: id,
-			Capabilities:    capabilities,
-			NoNewPrivileges: true,
+			Capabilities:    processCapabilities(id.UID, caps),
+			NoNewPrivileges: !o.privileged,
 		},
 		Mounts: []specs.Mount{
 			{Destination: "/proc", Type: "proc", Source: "proc", Options: []string{"nosuid", "noexec", "nodev"}},
 			{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "mode=755"}},
 			{Destination: "/dev/pts", Type: "devpts", Source: "devpts", Options: []string{"nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"}},
 			{Destination: "/dev/shm", Type: "tmpfs", Source: "shm", Options: []string{"nosuid", "noexec", "nodev", "mode=1777"}},
-			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"nosuid", "noexec", "nodev", "ro"}},
+			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: sysfs},
 			{Destination: "/etc/resolv.conf", Type: "bind", Source: "/etc/resolv.conf", Options: []string{"bind", "ro"}},
 			{Destination: "/etc/hosts", Type: "bind", Source: "/etc/hosts", Options: []string{"bind", "ro"}},
 		},
@@ -320,6 +328,12 @@ func containerSpec(c v1.Config, o runOptions, accounts imageAccounts) (*specs.Sp
 			MaskedPaths:   []string{"/proc/kcore", "/proc/keys", "/proc/timer_list"},
 			ReadonlyPaths: []string{"/proc/sys", "/proc/sysrq-trigger"},
 		},
+	}
+	if o.privileged {
+		// A runtime such as BuildKit can set up its own mounts and cgroups
+		// inside this guest. It has the same private /dev as any container.
+		spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths = nil, nil
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup", Source: "cgroup", Options: []string{"nosuid", "noexec", "nodev"}})
 	}
 	tmpfs := o.tmpfs
 	if o.readOnly {
@@ -559,6 +573,7 @@ func (services *guestServices) fillVolume(state string, v volume, s *share.Share
 		return err
 	}
 	if len(services.fills) == 1 {
+		setup.WriteString(". /run/kw-lower/timmy-path\n")
 		setup.WriteString(volumeFillScript)
 	}
 	fmt.Fprintf(setup, "fill_volume /data/container/rootfs %s %d\nexec %d>&-\n", shQuote(v.target), fd, fd)

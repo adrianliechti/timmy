@@ -118,6 +118,13 @@ func execProcess(guest runningGuest, req container.ExecCreateRequest) (specs.Pro
 			return p, badRequest("%v", err)
 		}
 		p.User = user
+		if p.Capabilities != nil {
+			p.Capabilities = processCapabilities(user.UID, p.Capabilities.Bounding)
+		}
+	}
+	if req.Privileged {
+		p.Capabilities = processCapabilities(p.User.UID, allCapabilities)
+		p.NoNewPrivileges = false
 	}
 	return p, nil
 }

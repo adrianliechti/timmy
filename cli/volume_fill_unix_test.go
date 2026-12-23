@@ -67,7 +67,7 @@ func TestFillVolumeScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		cmd := exec.Command("bash", "-c", "set -eu\n"+volumeFillScript+`fill_volume "$1" "$2" 3`, "bash", root, target)
+		cmd := exec.Command("bash", "-c", "set -eu\n"+containerPathScript+volumeFillScript+`fill_volume "$1" "$2" 3`, "bash", root, target)
 		cmd.ExtraFiles = []*os.File{guest}
 		var stderr strings.Builder
 		cmd.Stderr = &stderr

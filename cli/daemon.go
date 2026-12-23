@@ -30,6 +30,7 @@ import (
 type daemon struct {
 	cmd     Command
 	state   string
+	socket  string // Its Unix socket or named pipe, which clients may bind by name.
 	version string
 	debug   bool
 	ctx     context.Context // The daemon's life. Every guest ends with it.
@@ -95,6 +96,9 @@ func (cmd Command) daemon(ctx context.Context, args []string) error {
 		return err
 	}
 	d := newDaemon(ctx, cmd, state)
+	if scheme, socket, _ := strings.Cut(*host, "://"); scheme == "unix" || scheme == "npipe" {
+		d.socket = socket
+	}
 	d.debug = *debug
 	d.run = d.runGuest
 	if err := d.load(); err != nil {

@@ -78,14 +78,17 @@ func (d *daemon) createContainer(w http.ResponseWriter, r *http.Request) error {
 	if _, err := hostConfigSize(host); err != nil {
 		return badRequest("%v", err)
 	}
-	if _, _, err := containerMounts(host, d.volumesDir()); err != nil {
+	if _, _, err := d.containerMounts(host); err != nil {
 		return err
 	}
 	if host.NetworkMode == "" {
 		host.NetworkMode = "bridge"
 	}
-	if host.Privileged || len(host.CapAdd) > 0 || len(host.Devices) > 0 {
-		warnings = append(warnings, "timmy runs containers without privileges, added capabilities or devices of the host")
+	if _, err := guestCapabilities(host.Privileged, host.CapAdd, host.CapDrop); err != nil {
+		return badRequest("%v", err)
+	}
+	if len(host.Devices) > 0 {
+		warnings = append(warnings, "timmy does not pass host devices into a guest")
 	}
 	networks := map[string]*network.EndpointSettings{}
 	mode := string(host.NetworkMode)
@@ -445,7 +448,7 @@ func (c *daemonContainer) networksLocked() map[string]*network.EndpointSettings 
 func (c *daemonContainer) mountsLocked() []container.MountPoint {
 	host := c.rec.HostConfig
 	mounts := []container.MountPoint{}
-	volumes, tmpfs, _ := containerMounts(host, c.d.volumesDir())
+	volumes, tmpfs, _ := c.d.containerMounts(host)
 	for _, v := range volumes {
 		m := container.MountPoint{Type: mount.TypeBind, Source: v.source, Destination: v.target, RW: !v.readonly, Mode: "rw"}
 		if v.readonly {
