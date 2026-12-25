@@ -98,7 +98,7 @@ timmy image load --input myapp.tar
 
 The first container of an image unpacks its files once, in a guest of its own that reads them as timmy merges the image's layers, onto a disk that stays in the storage directory. Containers of the image start from that disk and write to a copy-on-write layer of their own, which goes with the container, so several of one image share the disk and none sees what another changes. A later container of `python:3.13-slim` starts in about half the time that unpacking the image for each run took, and the first one a little sooner as well. The disks of the eight images used last are kept, each a little larger than its image unpacked.
 
-Use `timmy COMMAND --help` for the options. Set `TIMMY_HOME` to change the local storage directory from `~/.timmy`.
+Use `timmy COMMAND --help` or `timmy help COMMAND` for the options. To enable completion in the current shell, run `source <(timmy completion bash)` in Bash or `source <(timmy completion zsh)` in Zsh. Set `TIMMY_HOME` to change the local storage directory from `~/.timmy`.
 
 ## Volumes
 

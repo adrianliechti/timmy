@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/Microsoft/go-winio v0.6.4
+	github.com/adrianliechti/go-cli v0.1.1
 	github.com/adrianliechti/roomette v0.2.7-0.20261223083418-ce092d007a41
 	github.com/compose-spec/compose-go/v2 v2.17.0
 	github.com/containerd/console v1.0.5
@@ -18,7 +19,6 @@ require (
 	github.com/moby/patternmatcher v0.6.1
 	github.com/moby/sys/user v0.5.1
 	github.com/opencontainers/runtime-spec v1.3.0
-	github.com/spf13/pflag v1.1.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 )
@@ -40,6 +40,7 @@ require (
 	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	gvisor.dev/gvisor v0.0.0-20261207090709-77c7b31d855a // indirect

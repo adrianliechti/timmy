@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/docker/cli/cli/config"
 	"github.com/docker/cli/cli/config/configfile"
 	"github.com/docker/cli/cli/config/credentials"
@@ -22,7 +23,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
-	"github.com/spf13/pflag"
 )
 
 // Docker Hub uses different names for login, image references and its v2 API.
@@ -34,43 +34,50 @@ func loginRegistry(server string) (name.Registry, error) {
 	return name.NewRegistry(server, name.StrictValidation)
 }
 
-func (cmd Command) login(ctx context.Context, args []string) error {
-	f := pflag.NewFlagSet("login", pflag.ContinueOnError)
-	f.SetOutput(cmd.Stdout)
-	username := f.StringP("username", "u", "", "Registry username")
-	password := f.StringP("password", "p", "", "Password or access token, or - to read it from stdin")
-	passwordStdin := f.Bool("password-stdin", false, "Read the password or access token from stdin")
-	f.Usage = func() {
-		fmt.Fprintf(cmd.Stdout, "Usage: %s login [OPTIONS] [REGISTRY]\n", cmd.Name)
-		f.PrintDefaults()
+func (cmd Command) registryCommand() *gocli.Command {
+	return &gocli.Command{
+		Name: "registry", Aliases: []string{"r"}, Category: "Images",
+		Usage: "Log in to a registry or out of it",
+		Commands: []*gocli.Command{
+			{
+				Name: "login", Usage: "Log in to a registry", ArgsUsage: "[REGISTRY]",
+				Flags: []gocli.Flag{
+					gocli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "Registry username"},
+					gocli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "Password or access token, or - to read it from stdin"},
+					gocli.BoolFlag{Name: "password-stdin", Usage: "Read the password or access token from stdin"},
+				},
+				Action: cmd.login,
+			},
+			{Name: "logout", Usage: "Log out of a registry", ArgsUsage: "[REGISTRY]", Action: cmd.logout},
+		},
 	}
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+}
+
+func (cmd Command) login(ctx context.Context, f *gocli.Command) error {
+	username, password := f.String("username"), f.String("password")
+	passwordStdin := f.Bool("password-stdin")
 	if f.NArg() > 1 {
 		return errors.New("login accepts one registry hostname, optionally with a port")
 	}
-	reg, err := loginRegistry(f.Arg(0))
+	reg, err := loginRegistry(f.Args().First())
 	if err != nil {
 		return err
 	}
-	if *passwordStdin && f.Changed("password") && *password != "-" {
+	if passwordStdin && f.IsSet("password") && password != "-" {
 		return errors.New("choose --password or --password-stdin")
 	}
-	if *password == "-" {
-		*passwordStdin = true
+	if password == "-" {
+		passwordStdin = true
 	}
-	if (*passwordStdin || f.Changed("password")) && *username == "" {
+	if (passwordStdin || f.IsSet("password")) && username == "" {
 		return errors.New("a password requires --username")
 	}
 
 	key := loginKey(reg)
 	dir := loginDir()
 	tty := hostTerminal(cmd.Stdin, cmd.Stderr, true)
-	if *username == "" {
-		if f.Changed("username") {
+	if username == "" {
+		if f.IsSet("username") {
 			return errors.New("username is empty")
 		}
 		cf, err := loginConfig(dir)
@@ -90,7 +97,7 @@ func (cmd Command) login(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	if *username == "" {
+	if username == "" {
 		if tty == nil {
 			return errors.New("use --username and --password-stdin when logging in from a pipe")
 		}
@@ -99,19 +106,19 @@ func (cmd Command) login(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		*username = strings.TrimSpace(line)
+		username = strings.TrimSpace(line)
 	}
-	if *username == "" {
+	if username == "" {
 		return errors.New("username is empty")
 	}
 	switch {
-	case *passwordStdin:
+	case passwordStdin:
 		var data bytes.Buffer
 		if err := copyInput(ctx, &data, cmd.Stdin); err != nil {
 			return err
 		}
-		*password = strings.TrimSuffix(strings.TrimSuffix(data.String(), "\n"), "\r")
-	case !f.Changed("password"):
+		password = strings.TrimSuffix(strings.TrimSuffix(data.String(), "\n"), "\r")
+	case !f.IsSet("password"):
 		if tty == nil {
 			return errors.New("use --password-stdin to supply the registry password")
 		}
@@ -119,17 +126,17 @@ func (cmd Command) login(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Fprint(cmd.Stderr, "Password: ")
-		*password, err = readLoginLine(ctx, cmd.Stdin)
+		password, err = readLoginLine(ctx, cmd.Stdin)
 		tty.Reset()
 		fmt.Fprintln(cmd.Stderr)
 		if err != nil {
 			return err
 		}
 	}
-	if *password == "" {
+	if password == "" {
 		return errors.New("password is empty")
 	}
-	entry := types.AuthConfig{ServerAddress: key, Username: *username, Password: *password}
+	entry := types.AuthConfig{ServerAddress: key, Username: username, Password: password}
 	if err := verifyLogin(ctx, reg, entry); err != nil {
 		return err
 	}
@@ -157,22 +164,11 @@ func loginDir() string {
 
 // logout removes the saved credentials of a registry, also those that an
 // older Docker saved under a URL of it.
-func (cmd Command) logout(ctx context.Context, args []string) error {
-	f := pflag.NewFlagSet("logout", pflag.ContinueOnError)
-	f.SetOutput(cmd.Stdout)
-	f.Usage = func() {
-		fmt.Fprintf(cmd.Stdout, "Usage: %s logout [REGISTRY]\n", cmd.Name)
-		f.PrintDefaults()
-	}
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+func (cmd Command) logout(ctx context.Context, f *gocli.Command) error {
 	if f.NArg() > 1 {
 		return errors.New("logout accepts one registry hostname, optionally with a port")
 	}
-	reg, err := loginRegistry(f.Arg(0))
+	reg, err := loginRegistry(f.Args().First())
 	if err != nil {
 		return err
 	}

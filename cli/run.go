@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -16,12 +17,12 @@ import (
 	"strings"
 	"time"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/roomette"
 	"github.com/docker/cli/pkg/kvfile"
 	"github.com/docker/go-units"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"github.com/spf13/pflag"
 )
 
 type runOptions struct {
@@ -109,60 +110,65 @@ func (e ExitStatus) ExitCode() int { return int(e) }
 
 func (e ExitStatus) Error() string { return fmt.Sprintf("container exited with status %d", int(e)) }
 
-func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
-	var o runOptions
-	f := pflag.NewFlagSet("run", pflag.ContinueOnError)
-	f.SetOutput(help)
-	f.SetInterspersed(false)
-	var platform platformFlags
-	platform.add(f, "Platform of the image, default the host's, "+hostPlatform().String())
-	entrypoint := f.String("entrypoint", "", "Override the image entrypoint")
-	f.StringVarP(&o.workdir, "workdir", "w", "", "Working directory inside the container (also --cwd)")
-	f.StringVar(&o.workdir, "cwd", "", "Working directory inside the container")
-	f.StringVarP(&o.user, "user", "u", "", "Container user or UID, optionally followed by :GROUP or :GID")
-	f.StringVar(&o.pull, "pull", "missing", "Pull policy (always, missing or never)")
-	var size sizeFlags
-	size.add(f, "CPUs of the container's guest, up to 16 (default 1)", "Memory of the container's guest, such as 512m or 8g (default 2g)")
-	env := f.StringArrayP("env", "e", nil, "Set NAME=VALUE or inherit NAME from the host (repeatable)")
-	envFiles := f.StringArray("env-file", nil, "Read environment variables from a file (repeatable)")
-	ports := f.StringArrayP("publish", "p", nil, "Publish [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable)")
-	volumes := f.StringArrayP("volume", "v", nil, "Mount HOST_PATH or VOLUME_NAME at /CONTAINER_PATH[:OPTIONS], with ro, rw or nocopy (repeatable)")
-	mounts := f.StringArray("mount", nil, "Mount type=bind|volume|tmpfs,source=SOURCE,target=/CONTAINER_PATH[,readonly][,volume-nocopy] (repeatable)")
-	tmpfs := f.StringArray("tmpfs", nil, "Mount a tmpfs at /CONTAINER_PATH[:OPTIONS], noexec unless OPTIONS say exec (repeatable)")
-	f.BoolVar(&o.readOnly, "read-only", false, "Mount the container's root file system read-only")
-	f.BoolVar(&o.privileged, "privileged", false, "Grant full privileges inside this container's Linux guest")
-	f.StringSliceVar(&o.capAdd, "cap-add", nil, "Add a Linux capability in the guest, such as SYS_ADMIN, or ALL (repeatable)")
-	f.StringSliceVar(&o.capDrop, "cap-drop", nil, "Drop a Linux capability in the guest, or ALL (repeatable)")
-	f.StringVar(&o.hostname, "hostname", "", "Host name of the container")
-	hosts := f.StringArray("add-host", nil, "Add HOST:IP to /etc/hosts, with host-gateway for the host itself (repeatable)")
-	network := f.String("network", "host", "Network mode (host shares localhost, private has its own, public-only allows public IPs, isolated blocks outbound access)")
-	f.StringVar(network, "net", "host", "Network of the container")
-	f.BoolVar(&o.init, "init", false, "Run an init process that forwards signals and reaps processes")
-	f.BoolVarP(&o.interactive, "interactive", "i", false, "Attach standard input")
-	f.BoolVarP(&o.tty, "tty", "t", false, "Allocate a pseudo-terminal")
-	f.Bool("rm", false, "Remove the container on exit, which is always done (also --remove)")
-	f.Bool("remove", false, "Remove the container on exit, which is always done")
-	// Apple's container has these second names. They share a line with the first.
-	for _, flag := range []string{"cwd", "remove", "net"} {
-		_ = f.MarkHidden(flag)
+func (cmd Command) runCommand() *gocli.Command {
+	return &gocli.Command{
+		Name: "run", Category: "Containers", Usage: "Run a container", ArgsUsage: "IMAGE [ARGUMENTS...]",
+		StopOnNthArg: new(1),
+		Flags: append(platformOptions("Platform of the image, default the host's, "+hostPlatform().String()),
+			gocli.StringFlag{Name: "cpus", Usage: "CPUs of the container's guest, up to 16 (default 1)"},
+			gocli.StringFlag{Name: "memory", Usage: "Memory of the container's guest, such as 512m or 8g (default 2g)"},
+			gocli.StringFlag{Name: "entrypoint", Usage: "Override the image entrypoint"},
+			gocli.StringFlag{Name: "workdir", Aliases: []string{"w", "cwd"}, Usage: "Working directory inside the container"},
+			gocli.StringFlag{Name: "user", Aliases: []string{"u"}, Usage: "Container user or UID, optionally followed by :GROUP or :GID"},
+			gocli.StringFlag{Name: "pull", Value: "missing", Usage: "Pull policy (always, missing or never)"},
+			gocli.StringSliceFlag{Name: "env", Aliases: []string{"e"}, NoSplit: true, Usage: "Set NAME=VALUE or inherit NAME from the host (repeatable)"},
+			gocli.StringSliceFlag{Name: "env-file", NoSplit: true, Usage: "Read environment variables from a file (repeatable)"},
+			gocli.StringSliceFlag{Name: "publish", Aliases: []string{"p"}, NoSplit: true, Usage: "Publish [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable)"},
+			gocli.StringSliceFlag{Name: "volume", Aliases: []string{"v"}, NoSplit: true, Usage: "Mount HOST_PATH or VOLUME_NAME at /CONTAINER_PATH[:OPTIONS], with ro, rw or nocopy (repeatable)"},
+			gocli.StringSliceFlag{Name: "mount", NoSplit: true, Usage: "Mount type=bind|volume|tmpfs,source=SOURCE,target=/CONTAINER_PATH[,readonly][,volume-nocopy] (repeatable)"},
+			gocli.StringSliceFlag{Name: "tmpfs", NoSplit: true, Usage: "Mount a tmpfs at /CONTAINER_PATH[:OPTIONS], noexec unless OPTIONS say exec (repeatable)"},
+			gocli.BoolFlag{Name: "read-only", Usage: "Mount the container's root file system read-only"},
+			gocli.BoolFlag{Name: "privileged", Usage: "Grant full privileges inside this container's Linux guest"},
+			gocli.Option[csvList]{Name: "cap-add", Usage: "Add a Linux capability in the guest, such as SYS_ADMIN, or ALL (repeatable)"},
+			gocli.Option[csvList]{Name: "cap-drop", Usage: "Drop a Linux capability in the guest, or ALL (repeatable)"},
+			gocli.StringFlag{Name: "hostname", Usage: "Host name of the container"},
+			gocli.StringSliceFlag{Name: "add-host", NoSplit: true, Usage: "Add HOST:IP to /etc/hosts, with host-gateway for the host itself (repeatable)"},
+			gocli.StringFlag{Name: "network", Aliases: []string{"net"}, Value: "host", Usage: "Network mode (host shares localhost, private has its own, public-only allows public IPs, isolated blocks outbound access)"},
+			gocli.BoolFlag{Name: "init", Usage: "Run an init process that forwards signals and reaps processes"},
+			gocli.BoolFlag{Name: "interactive", Aliases: []string{"i"}, Usage: "Attach standard input"},
+			gocli.BoolFlag{Name: "tty", Aliases: []string{"t"}, Usage: "Allocate a pseudo-terminal"},
+			gocli.BoolFlag{Name: "rm", Aliases: []string{"remove"}, Usage: "Remove the container on exit, which is always done"},
+		),
+		Action: func(ctx context.Context, f *gocli.Command) error {
+			o, err := runOptionsFrom(f)
+			if err != nil {
+				return err
+			}
+			return cmd.runContainer(ctx, o)
+		},
 	}
-	f.Usage = func() {
-		fmt.Fprintf(help, "Usage: %s run [OPTIONS] IMAGE [ARGUMENTS...]\n", name)
-		f.PrintDefaults()
+}
+
+func runOptionsFrom(f *gocli.Command) (runOptions, error) {
+	o := runOptions{
+		workdir: f.String("workdir"), user: f.String("user"), pull: f.String("pull"),
+		readOnly: f.Bool("read-only"), privileged: f.Bool("privileged"),
+		capAdd: f.StringSlice("cap-add"), capDrop: f.StringSlice("cap-drop"),
+		hostname: f.String("hostname"), init: f.Bool("init"),
+		interactive: f.Bool("interactive"), tty: f.Bool("tty"),
 	}
-	if err := f.Parse(args); err != nil {
-		return o, err
-	}
+	platform := platformFrom(f)
+	network := f.String("network")
 	if f.NArg() == 0 {
 		return o, errors.New("run requires an image")
 	}
 	if _, err := guestCapabilities(o.privileged, o.capAdd, o.capDrop); err != nil {
 		return o, err
 	}
-	if f.Changed("entrypoint") {
+	if f.IsSet("entrypoint") {
 		o.entrypoint = []string{}
-		if *entrypoint != "" {
-			o.entrypoint = []string{*entrypoint}
+		if entrypoint := f.String("entrypoint"); entrypoint != "" {
+			o.entrypoint = []string{entrypoint}
 		}
 	}
 	if o.workdir != "" && !path.IsAbs(o.workdir) {
@@ -174,12 +180,12 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		return o, fmt.Errorf("invalid --pull policy %q", o.pull)
 	}
 	var err error
-	o.image, err = localReference(f.Arg(0))
+	o.image, err = localReference(f.Args().First())
 	if err != nil {
 		return o, err
 	}
-	o.command = f.Args()[1:]
-	o.env, err = parseRunEnv(*envFiles, *env)
+	o.command = f.Args().Tail()
+	o.env, err = parseRunEnv(f.StringSlice("env-file"), f.StringSlice("env"))
 	if err != nil {
 		return o, err
 	}
@@ -188,17 +194,17 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		return o, err
 	}
 	o.platform, o.eitherPlatform = *chosen, !platform.chosen()
-	if o.size, err = size.get(); err != nil {
+	if o.size, err = sizeFrom(f).get(); err != nil {
 		return o, err
 	}
-	for _, s := range *ports {
+	for _, s := range f.StringSlice("publish") {
 		p, err := parsePort(s)
 		if err != nil {
 			return o, err
 		}
 		o.ports = append(o.ports, p)
 	}
-	switch *network {
+	switch network {
 	case "host":
 		o.loopback = true
 	case "private":
@@ -207,14 +213,14 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	case "isolated":
 		o.policy = roomette.NetworkIsolated
 	default:
-		return o, fmt.Errorf("invalid --network %q, expected host, private, public-only or isolated", *network)
+		return o, fmt.Errorf("invalid --network %q, expected host, private, public-only or isolated", network)
 	}
 	if o.hostname != "" && (len(o.hostname) > 64 || !hostName.MatchString(o.hostname)) {
 		return o, fmt.Errorf("invalid --hostname %q", o.hostname)
 	}
 	// As in Docker, the container finds its own name.
 	o.hosts = []string{roomette.GuestIP + " " + cmp.Or(o.hostname, "timmy")}
-	for _, s := range *hosts {
+	for _, s := range f.StringSlice("add-host") {
 		line, err := parseAddHost(s)
 		if err != nil {
 			return o, err
@@ -229,7 +235,7 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		targets[t] = true
 		return nil
 	}
-	for _, s := range *volumes {
+	for _, s := range f.StringSlice("volume") {
 		v, err := parseVolume(s)
 		if err == nil {
 			err = target(v.target)
@@ -239,7 +245,7 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		}
 		o.volumes = append(o.volumes, v)
 	}
-	for _, s := range *mounts {
+	for _, s := range f.StringSlice("mount") {
 		v, t, err := parseMount(s)
 		if err != nil {
 			return o, err
@@ -255,7 +261,7 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 			return o, err
 		}
 	}
-	for _, s := range *tmpfs {
+	for _, s := range f.StringSlice("tmpfs") {
 		t, err := parseTmpfs("--tmpfs", s)
 		if err == nil {
 			err = target(t.target)
@@ -469,7 +475,7 @@ func parseVolume(s string) (volume, error) {
 	spec := s
 	// The options follow the last colon. A target has a slash.
 	if i := strings.LastIndexByte(spec, ':'); i > 0 && !strings.Contains(spec[i+1:], "/") {
-		for _, option := range strings.Split(spec[i+1:], ",") {
+		for option := range strings.SplitSeq(spec[i+1:], ",") {
 			switch option {
 			case "ro", "rw":
 				v.readonly = option == "ro"

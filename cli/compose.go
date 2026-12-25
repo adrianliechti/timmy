@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -11,26 +10,12 @@ import (
 	"slices"
 	"strings"
 
+	gocli "github.com/adrianliechti/go-cli"
 	composecli "github.com/compose-spec/compose-go/v2/cli"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/distribution/reference"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/spf13/pflag"
 )
-
-const composeUsage = `Usage: %[1]s [OPTIONS] COMMAND
-
-Commands:
-  run      Run the services in the foreground, until they exit or are interrupted
-  build    Build the images of the services that have a build section
-  pull     Pull the images of the services
-  images   List the images of the services
-  config   Print the Compose file as it is used
-
-Use '%[1]s COMMAND --help' for the options of a command.
-
-Options:
-`
 
 // composeSource says where the project of a compose command comes from.
 type composeSource struct {
@@ -38,58 +23,84 @@ type composeSource struct {
 	name, dir                 string
 }
 
-func (cmd Command) compose(ctx context.Context, args []string) error {
+func (cmd Command) composeCommand() *gocli.Command {
 	cmd.Name += " compose"
-	f := pflag.NewFlagSet("compose", pflag.ContinueOnError)
-	f.SetOutput(cmd.Stdout)
-	// What follows the command belongs to it.
-	f.SetInterspersed(false)
-	var source composeSource
-	f.StringArrayVarP(&source.files, "file", "f", nil, "Compose file (repeatable, default compose.yaml in this or a parent directory)")
-	f.StringVarP(&source.name, "project-name", "p", "", "Project name (default the name of the directory)")
-	f.StringVar(&source.dir, "project-directory", "", "Directory that relative paths start from (default that of the Compose file)")
-	f.StringArrayVar(&source.envFiles, "env-file", nil, "File of variables for the Compose file (repeatable, default .env)")
-	f.StringArrayVar(&source.profiles, "profile", nil, "Enable the services of a profile (repeatable)")
-	f.Usage = func() {
-		fmt.Fprintf(cmd.Stdout, composeUsage, cmd.Name)
-		f.PrintDefaults()
+	return &gocli.Command{
+		Name: "compose", Category: "Containers", Usage: "Run the services of a Compose file",
+		// The project options precede the subcommand. Later options belong to the service operation.
+		Flags: []gocli.Flag{
+			gocli.StringSliceFlag{Name: "file", Aliases: []string{"f"}, NoSplit: true, Local: true, Usage: "Compose file (repeatable, default compose.yaml in this or a parent directory)"},
+			gocli.StringFlag{Name: "project-name", Aliases: []string{"p"}, Local: true, Usage: "Project name (default the name of the directory)"},
+			gocli.StringFlag{Name: "project-directory", Local: true, Usage: "Directory that relative paths start from (default that of the Compose file)"},
+			gocli.StringSliceFlag{Name: "env-file", NoSplit: true, Local: true, Usage: "File of variables for the Compose file (repeatable, default .env)"},
+			gocli.StringSliceFlag{Name: "profile", NoSplit: true, Local: true, Usage: "Enable the services of a profile (repeatable)"},
+		},
+		Commands: []*gocli.Command{
+			{
+				Name: "run", Usage: "Run the services in the foreground until they exit or are interrupted", ArgsUsage: "[SERVICE...]",
+				Flags: []gocli.Flag{
+					gocli.BoolFlag{Name: "build", Usage: "Build the images of the services again before starting them"},
+					gocli.BoolFlag{Name: "no-build", Usage: "Do not build an image that is missing"},
+					gocli.StringFlag{Name: "pull", Usage: "When to pull the images, for all services (always, missing or never)"},
+					gocli.BoolFlag{Name: "no-deps", Usage: "Do not start what the named services depend on"},
+					gocli.BoolFlag{Name: "abort-on-container-exit", Usage: "Stop all services when one of them exits"},
+					gocli.StringFlag{Name: "exit-code-from", Usage: "Stop all services when this one exits, and exit with its status"},
+					gocli.IntFlag{Name: "timeout", Aliases: []string{"t"}, Value: 10, Usage: "Seconds that a service has to stop before it is ended"},
+					gocli.BoolFlag{Name: "quiet-pull", Usage: "Pull without progress output"},
+					gocli.BoolFlag{Name: "no-log-prefix", Usage: "Print the output without the name of its service"},
+					gocli.BoolFlag{Name: "no-color", Usage: "Print the names of the services without color"},
+				},
+				Action: cmd.composeRun,
+			},
+			{
+				Name: "build", Usage: "Build the images of the services that have a build section", ArgsUsage: "[SERVICE...]",
+				Flags: []gocli.Flag{
+					gocli.BoolFlag{Name: "no-cache", Usage: "Build without cached layers"},
+					gocli.BoolFlag{Name: "pull", Usage: "Resolve base images from the registry"},
+					gocli.StringSliceFlag{Name: "build-arg", NoSplit: true, Usage: "Build argument NAME=VALUE for all services (repeatable)"},
+					builderCPUFlag, builderMemoryFlag,
+				},
+				Action: cmd.composeBuild,
+			},
+			{
+				Name: "pull", Usage: "Pull the images of the services", ArgsUsage: "[SERVICE...]",
+				Flags: []gocli.Flag{
+					gocli.BoolFlag{Name: "quiet", Aliases: []string{"q"}, Usage: "Pull without progress output"},
+					gocli.BoolFlag{Name: "include-deps", Usage: "Also pull what the named services depend on"},
+					gocli.BoolFlag{Name: "ignore-buildable", Usage: "Skip the services that have a build section"},
+					gocli.BoolFlag{Name: "ignore-pull-failures", Usage: "Pull what can be pulled"},
+				},
+				Action: cmd.composePull,
+			},
+			{
+				Name: "images", Usage: "List the images of the services", ArgsUsage: "[SERVICE...]",
+				Flags: []gocli.Flag{
+					gocli.BoolFlag{Name: "quiet", Aliases: []string{"q"}, Usage: "Only print the names of the images that are here"},
+					gocli.BoolFlag{Name: "verbose", Aliases: []string{"v"}, Usage: "Also print platforms, age and size"},
+					gocli.StringFlag{Name: "format", Value: "table", Usage: "Output format (table or json)"},
+				},
+				Action: cmd.composeImages,
+			},
+			{
+				Name: "config", Usage: "Print the Compose file as it is used", ArgsUsage: "[SERVICE...]",
+				Flags: []gocli.Flag{
+					gocli.BoolFlag{Name: "services", Usage: "Print the names of the services, one per line"},
+					gocli.BoolFlag{Name: "images", Usage: "Print the names of the images, one per line"},
+					gocli.BoolFlag{Name: "quiet", Aliases: []string{"q"}, Usage: "Only check the Compose file"},
+					gocli.StringFlag{Name: "format", Value: "yaml", Usage: "Output format (yaml or json)"},
+				},
+				Action: cmd.composeConfig,
+			},
+		},
 	}
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if f.NArg() == 0 || f.Arg(0) == "help" {
-		f.Usage()
-		return nil
-	}
-	rest := f.Args()[1:]
-	switch f.Arg(0) {
-	case "run":
-		return cmd.composeRun(ctx, source, rest)
-	case "build":
-		return cmd.composeBuild(ctx, source, rest)
-	case "pull":
-		return cmd.composePull(ctx, source, rest)
-	case "images":
-		return cmd.composeImages(ctx, source, rest)
-	case "config":
-		return cmd.composeConfig(ctx, source, rest)
-	case "up":
-		return fmt.Errorf("unknown compose command %q, use %s run", f.Arg(0), cmd.Name)
-	}
-	return fmt.Errorf("unknown compose command %q, use run, build, pull, images or config", f.Arg(0))
 }
 
-// composeFlags starts the flags of one compose command.
-func (cmd Command) composeFlags(command, usage string) *pflag.FlagSet {
-	f := pflag.NewFlagSet(command, pflag.ContinueOnError)
-	f.SetOutput(cmd.Stdout)
-	f.Usage = func() {
-		fmt.Fprintf(cmd.Stdout, "Usage: %s %s %s\n", cmd.Name, command, usage)
-		f.PrintDefaults()
+func sourceFrom(cmd *gocli.Command) composeSource {
+	parent := cmd.Lineage()[1]
+	return composeSource{
+		files: parent.StringSlice("file"), envFiles: parent.StringSlice("env-file"), profiles: parent.StringSlice("profile"),
+		name: parent.String("project-name"), dir: parent.String("project-directory"),
 	}
-	return f
 }
 
 // load reads the Compose files the way Docker Compose finds and merges them,
@@ -235,18 +246,9 @@ func unsupported(used map[string]bool) string {
 	return strings.Join(names, ", ")
 }
 
-func (cmd Command) composeBuild(ctx context.Context, source composeSource, args []string) error {
-	f := cmd.composeFlags("build", "[OPTIONS] [SERVICE...]")
-	var o composeBuildOptions
-	f.BoolVar(&o.noCache, "no-cache", false, "Build without cached layers")
-	f.BoolVar(&o.pull, "pull", false, "Resolve base images from the registry")
-	f.StringArrayVar(&o.args, "build-arg", nil, "Build argument NAME=VALUE for all services (repeatable)")
-	o.size.add(f, "CPUs of the builder's guest, up to 16 (default half of the host's)", "Memory of the builder's guest, such as 8g (default 4g)")
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+func (cmd Command) composeBuild(ctx context.Context, f *gocli.Command) error {
+	source := sourceFrom(f)
+	o := composeBuildOptions{noCache: f.Bool("no-cache"), pull: f.Bool("pull"), args: f.StringSlice("build-arg"), size: sizeFrom(f)}
 	if _, err := o.size.get(); err != nil {
 		return err
 	}
@@ -264,18 +266,9 @@ func (cmd Command) composeBuild(ctx context.Context, source composeSource, args 
 	return nil
 }
 
-func (cmd Command) composePull(ctx context.Context, source composeSource, args []string) error {
-	f := cmd.composeFlags("pull", "[OPTIONS] [SERVICE...]")
-	quiet := f.BoolP("quiet", "q", false, "Pull without progress output")
-	dependencies := f.Bool("include-deps", false, "Also pull what the named services depend on")
-	buildable := f.Bool("ignore-buildable", false, "Skip the services that have a build section")
-	failures := f.Bool("ignore-pull-failures", false, "Pull what can be pulled")
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	project, err := source.load(ctx, f.Args(), *dependencies)
+func (cmd Command) composePull(ctx context.Context, f *gocli.Command) error {
+	source := sourceFrom(f)
+	project, err := source.load(ctx, f.Args(), f.Bool("include-deps"))
 	if err != nil {
 		return err
 	}
@@ -284,14 +277,14 @@ func (cmd Command) composePull(ctx context.Context, source composeSource, args [
 		return err
 	}
 	progress := cmd
-	if *quiet {
+	if f.Bool("quiet") {
 		progress.Stderr = io.Discard
 	}
 	pulled := map[string]bool{}
 	for _, name := range project.ServiceNames() {
 		s := project.Services[name]
 		// An image without a name is only ever built.
-		if s.Image == "" || s.PullPolicy == types.PullPolicyNever || s.PullPolicy == types.PullPolicyBuild || (s.Build != nil && *buildable) {
+		if s.Image == "" || s.PullPolicy == types.PullPolicyNever || s.PullPolicy == types.PullPolicyBuild || (s.Build != nil && f.Bool("ignore-buildable")) {
 			continue
 		}
 		image, platform, err := serviceImage(project, s)
@@ -310,7 +303,7 @@ func (cmd Command) composePull(ctx context.Context, source composeSource, args [
 		img, err := progress.pullImage(ctx, state, image, platforms...)
 		if err != nil {
 			// The image of a service that can be built need not be published.
-			if ctx.Err() == nil && (*failures || s.Build != nil) {
+			if ctx.Err() == nil && (f.Bool("ignore-pull-failures") || s.Build != nil) {
 				fmt.Fprintf(cmd.Stderr, "Service %s: %v\n", name, err)
 				continue
 			}
@@ -323,16 +316,8 @@ func (cmd Command) composePull(ctx context.Context, source composeSource, args [
 	return nil
 }
 
-func (cmd Command) composeImages(ctx context.Context, source composeSource, args []string) error {
-	f := cmd.composeFlags("images", "[OPTIONS] [SERVICE...]")
-	quiet := f.BoolP("quiet", "q", false, "Only print the names of the images that are here")
-	verbose := f.BoolP("verbose", "v", false, "Also print platforms, age and size")
-	format := f.String("format", "table", "Output format (table or json)")
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+func (cmd Command) composeImages(ctx context.Context, f *gocli.Command) error {
+	source := sourceFrom(f)
 	project, err := source.load(ctx, f.Args(), false)
 	if err != nil {
 		return err
@@ -371,30 +356,22 @@ func (cmd Command) composeImages(ctx context.Context, source composeSource, args
 		info.Service = name
 		images = append(images, info)
 	}
-	return writeImages(cmd.Stdout, images, *format, *quiet, *verbose)
+	return writeImages(cmd.Stdout, images, f.String("format"), f.Bool("quiet"), f.Bool("verbose"))
 }
 
-func (cmd Command) composeConfig(ctx context.Context, source composeSource, args []string) error {
-	f := cmd.composeFlags("config", "[OPTIONS] [SERVICE...]")
-	services := f.Bool("services", false, "Print the names of the services, one per line")
-	images := f.Bool("images", false, "Print the names of the images, one per line")
-	quiet := f.BoolP("quiet", "q", false, "Only check the Compose file")
-	format := f.String("format", "yaml", "Output format (yaml or json)")
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+func (cmd Command) composeConfig(ctx context.Context, f *gocli.Command) error {
+	source := sourceFrom(f)
+	format := f.String("format")
 	project, err := source.load(ctx, f.Args(), true)
-	if err != nil || *quiet {
+	if err != nil || f.Bool("quiet") {
 		return err
 	}
 	var text []byte
 	switch {
-	case *services || *images:
+	case f.Bool("services") || f.Bool("images"):
 		for _, name := range project.ServiceNames() {
 			line := name
-			if *images {
+			if f.Bool("images") {
 				if line, _, err = serviceImage(project, project.Services[name]); err != nil {
 					return err
 				}
@@ -402,14 +379,14 @@ func (cmd Command) composeConfig(ctx context.Context, source composeSource, args
 			}
 			text = append(text, line+"\n"...)
 		}
-	case *format == "json":
+	case format == "json":
 		if text, err = project.MarshalJSON(); err == nil {
 			text = append(text, '\n')
 		}
-	case *format == "yaml":
+	case format == "yaml":
 		text, err = project.MarshalYAML()
 	default:
-		err = fmt.Errorf("unsupported format %q, use yaml or json", *format)
+		err = fmt.Errorf("unsupported format %q, use yaml or json", format)
 	}
 	if err != nil {
 		return err

@@ -16,6 +16,8 @@ func TestEmbeddedCommandHelp(t *testing.T) {
 		usage string
 	}{
 		{[]string{"help"}, "Usage: mytool container COMMAND"},
+		{[]string{"help", "i", "ls"}, "Usage: mytool container image list [OPTIONS]"},
+		{[]string{"help", "compose", "run"}, "Usage: mytool container compose run [OPTIONS]"},
 		{[]string{"build", "--help"}, "mytool container build [OPTIONS] [CONTEXT]"},
 		{[]string{"run", "--help"}, "mytool container run [OPTIONS] IMAGE"},
 		{[]string{"image"}, "Usage: mytool container image COMMAND"},
@@ -42,12 +44,17 @@ func TestEmbeddedCommandHelp(t *testing.T) {
 		}
 	}
 	stdout.Reset()
-	// Commands that have moved say where to.
 	for args, want := range map[string]string{
-		"unknown": "mytool container COMMAND", "pull alpine": "mytool container image pull", "rmi alpine": "mytool container image delete",
-		"login": "mytool container registry login", "image prune": "mytool container image COMMAND", "registry list": "mytool container registry COMMAND",
-		"logout": "mytool container registry logout", "volume unknown": "mytool container volume COMMAND",
-		"compose up": "mytool container compose run", "compose down": "run, build, pull, images or config",
+		"unknown":        "mytool container COMMAND",
+		"pull alpine":    "mytool container COMMAND",
+		"rmi alpine":     "mytool container COMMAND",
+		"login":          "mytool container COMMAND",
+		"logout":         "mytool container COMMAND",
+		"image prune":    "mytool container image COMMAND",
+		"registry list":  "mytool container registry COMMAND",
+		"volume unknown": "mytool container volume COMMAND",
+		"compose up":     "mytool container compose [OPTIONS] COMMAND",
+		"compose down":   "mytool container compose [OPTIONS] COMMAND",
 	} {
 		if err := cmd.Run(t.Context(), strings.Fields(args)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: unexpected error: %v", args, err)
@@ -55,5 +62,24 @@ func TestEmbeddedCommandHelp(t *testing.T) {
 	}
 	if stdout.Len() != 0 || stderr.Len() != 0 {
 		t.Error("expected the error to be returned to the parent")
+	}
+}
+
+func TestRunCompletionStopsAtImage(t *testing.T) {
+	var out bytes.Buffer
+	cmd := cli.Command{Stdout: &out}
+	for _, tc := range []struct {
+		words []string
+		want  string
+	}{
+		{[]string{"run", "-it", "--work"}, "--workdir\n"},
+		{[]string{"run", "-it", "alpine", "--work"}, ""},
+		{[]string{"run", "--", "--work"}, ""},
+	} {
+		out.Reset()
+		args := append([]string{"completion", "--query", "--"}, tc.words...)
+		if err := cmd.Run(t.Context(), args); err != nil || out.String() != tc.want {
+			t.Errorf("completion for %q: %q, %v", tc.words, out.String(), err)
+		}
 	}
 }

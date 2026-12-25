@@ -18,11 +18,11 @@ import (
 	"sync"
 	"time"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/roomette"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/go-units"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/spf13/pflag"
 )
 
 type composeRunOptions struct {
@@ -33,34 +33,24 @@ type composeRunOptions struct {
 
 // composeRun runs the services of a project, each in a guest of its own, until
 // all of them have exited or the context ends.
-func (cmd Command) composeRun(ctx context.Context, source composeSource, args []string) error {
-	f := cmd.composeFlags("run", "[OPTIONS] [SERVICE...]")
-	var o composeRunOptions
-	f.BoolVar(&o.build, "build", false, "Build the images of the services again before starting them")
-	f.BoolVar(&o.noBuild, "no-build", false, "Do not build an image that is missing")
-	f.StringVar(&o.pull, "pull", "", "When to pull the images, for all services (always, missing or never)")
-	f.BoolVar(&o.noDeps, "no-deps", false, "Do not start what the named services depend on")
-	f.BoolVar(&o.abort, "abort-on-container-exit", false, "Stop all services when one of them exits")
-	f.StringVar(&o.exitCodeFrom, "exit-code-from", "", "Stop all services when this one exits, and exit with its status")
-	timeout := f.IntP("timeout", "t", 10, "Seconds that a service has to stop before it is ended")
-	f.BoolVar(&o.quietPull, "quiet-pull", false, "Pull without progress output")
-	noPrefix := f.Bool("no-log-prefix", false, "Print the output without the name of its service")
-	noColor := f.Bool("no-color", false, "Print the names of the services without color")
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
+func (cmd Command) composeRun(ctx context.Context, f *gocli.Command) error {
+	source := sourceFrom(f)
+	o := composeRunOptions{
+		build: f.Bool("build"), noBuild: f.Bool("no-build"), noDeps: f.Bool("no-deps"),
+		abort: f.Bool("abort-on-container-exit"), quietPull: f.Bool("quiet-pull"),
+		pull: f.String("pull"), exitCodeFrom: f.String("exit-code-from"),
 	}
+	timeout := f.Int("timeout")
 	switch {
 	case o.build && o.noBuild:
 		return errors.New("choose --build or --no-build")
 	case !slices.Contains([]string{"", "always", "missing", "never"}, o.pull):
 		return fmt.Errorf("invalid --pull policy %q", o.pull)
-	case *timeout < 0:
+	case timeout < 0:
 		return errors.New("--timeout cannot be negative")
 	}
-	if f.Changed("timeout") {
-		grace := time.Duration(*timeout) * time.Second
+	if f.IsSet("timeout") {
+		grace := time.Duration(timeout) * time.Second
 		o.grace = &grace
 	}
 	project, err := source.load(ctx, f.Args(), !o.noDeps)
@@ -83,8 +73,8 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 
 	run := &serviceRun{options: o, services: map[string]*service{}}
 	run.start = func(ctx context.Context, s *service, o runOptions) error { return s.out.runContainer(ctx, o) }
-	run.log = &serviceLog{stdout: cmd.Stdout, stderr: cmd.Stderr, prefix: !*noPrefix}
-	if !*noColor && os.Getenv("NO_COLOR") == "" && hostTerminal(cmd.Stdin, cmd.Stdout, false) != nil {
+	run.log = &serviceLog{stdout: cmd.Stdout, stderr: cmd.Stderr, prefix: !f.Bool("no-log-prefix")}
+	if !f.Bool("no-color") && os.Getenv("NO_COLOR") == "" && hostTerminal(cmd.Stdin, cmd.Stdout, false) != nil {
 		if restore, err := enableTerminalOutput(cmd.Stdout); err == nil {
 			defer restore()
 			run.log.color = true

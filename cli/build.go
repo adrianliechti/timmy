@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -10,9 +11,9 @@ import (
 	"slices"
 	"strings"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/roomette"
 	"github.com/distribution/reference"
-	"github.com/spf13/pflag"
 )
 
 type job struct {
@@ -48,46 +49,69 @@ func imageTag(raw string) (string, error) {
 	return reference.TagNameOnly(ref).String(), nil
 }
 
-func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (buildOptions, error) {
-	var b buildOptions
-	f := pflag.NewFlagSet("build", pflag.ContinueOnError)
-	f.SetOutput(help)
-	tags := f.StringArrayP("tag", "t", nil, "Image name, optionally with a tag (repeatable)")
-	file := f.StringP("file", "f", "", "Dockerfile path, or - for stdin (default CONTEXT/Dockerfile)")
-	buildArgs := f.StringArray("build-arg", nil, "Build argument NAME[=VALUE] (repeatable)")
-	target := f.String("target", "", "Build up to the named Dockerfile stage")
-	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default the host's, "+hostPlatform().String())
-	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
-	builder := f.String("builder", "roomette", "BuildKit worker in the Roomette guest")
-	var size sizeFlags
-	size.add(f, "CPUs of the builder's guest, up to 16 (default half of the host's)", "Memory of the builder's guest, such as 8g (default 4g)")
-	output := f.StringP("output", "o", "", "Export an OCI archive, e.g. type=oci,dest=image.tar")
-	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
-	noCache := f.Bool("no-cache", false, "Build without cached layers")
-	pull := f.Bool("pull", false, "Resolve base images from the registry")
-	f.BoolVar(&b.NoHostCertificates, "no-host-certificates", false, "Keep the host's certificate authorities out of RUN steps")
-	f.BoolVar(&b.push, "push", false, "Push every supplied tag after a successful build")
-	// For scripts written for docker buildx. Its one value is the default.
-	_ = f.MarkHidden("builder")
-	f.Usage = func() { fmt.Fprintf(help, "Usage: %s build [OPTIONS] [CONTEXT]\n", name); f.PrintDefaults() }
-	if err := f.Parse(args); err != nil {
-		return b, err
+func (cmd Command) buildCommand() *gocli.Command {
+	return &gocli.Command{
+		Name: "build", Category: "Images", Usage: "Build an image from a Dockerfile", ArgsUsage: "[CONTEXT]",
+		Flags: []gocli.Flag{
+			builderCPUFlag, builderMemoryFlag,
+			gocli.StringSliceFlag{Name: "tag", Aliases: []string{"t"}, NoSplit: true, Usage: "Image name, optionally with a tag (repeatable)"},
+			gocli.StringFlag{Name: "file", Aliases: []string{"f"}, Usage: "Dockerfile path, or - for stdin (default CONTEXT/Dockerfile)"},
+			gocli.StringSliceFlag{Name: "build-arg", NoSplit: true, Usage: "Build argument NAME[=VALUE] (repeatable)"},
+			gocli.StringFlag{Name: "target", Usage: "Build up to the named Dockerfile stage"},
+			gocli.Option[csvList]{Name: "platform", Usage: "Target platforms (linux/arm64, linux/amd64), default the host's, " + hostPlatform().String()},
+			gocli.StringSliceFlag{Name: "arch", Aliases: []string{"a"}, NoSplit: true, Usage: "Target architecture alone (arm64 or amd64, repeatable)"},
+			gocli.StringFlag{Name: "builder", Value: "roomette", Hidden: true, Usage: "BuildKit worker in the Roomette guest"},
+			gocli.StringFlag{Name: "output", Aliases: []string{"o"}, Usage: "Export an OCI archive, e.g. type=oci,dest=image.tar"},
+			gocli.BoolFlag{Name: "load", Usage: "Import the finished archive into a host Docker engine"},
+			gocli.BoolFlag{Name: "no-cache", Usage: "Build without cached layers"},
+			gocli.BoolFlag{Name: "pull", Usage: "Resolve base images from the registry"},
+			gocli.BoolFlag{Name: "no-host-certificates", Usage: "Keep the host's certificate authorities out of RUN steps"},
+			gocli.BoolFlag{Name: "push", Usage: "Push every supplied tag after a successful build"},
+		},
+		Action: func(ctx context.Context, f *gocli.Command) error {
+			b, err := buildOptionsFrom(f, f.Reader)
+			if err != nil {
+				return err
+			}
+			return cmd.buildImage(ctx, b)
+		},
 	}
+}
+
+// Compose feeds its generated build arguments to the same parser, with an
+// optional inline Dockerfile in place of the process input.
+func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (buildOptions, error) {
+	cmd, err := (Command{Name: name, Stdout: help}).app().Parse(append([]string{"build"}, args...))
+	if err != nil {
+		return buildOptions{}, err
+	}
+	return buildOptionsFrom(cmd, stdin)
+}
+
+func buildOptionsFrom(f *gocli.Command, stdin io.Reader) (buildOptions, error) {
+	b := buildOptions{
+		push:               f.Bool("push"),
+		load:               f.Bool("load"),
+		NoHostCertificates: f.Bool("no-host-certificates"),
+	}
+	tags := f.StringSlice("tag")
+	file := f.String("file")
+	platforms := f.StringSlice("platform")
 	if f.NArg() > 1 {
 		return b, errors.New("build takes one local context directory, by default the current one")
 	}
 	context := "."
 	if f.NArg() == 1 {
-		context = f.Arg(0)
+		context = f.Args().First()
 	}
-	if *builder != "roomette" {
-		return b, fmt.Errorf("unknown builder %q (available builder: roomette)", *builder)
+	if builder := f.String("builder"); builder != "roomette" {
+		return b, fmt.Errorf("unknown builder %q (available builder: roomette)", builder)
 	}
 	var err error
-	if b.Size, err = size.get(); err != nil {
+	if b.Size, err = sizeFrom(f).get(); err != nil {
 		return b, err
 	}
-	if b.push && len(*tags) == 0 {
+	if b.push && len(tags) == 0 {
 		return b, errors.New("--push requires at least one --tag")
 	}
 	b.ContextDir, err = filepath.Abs(context)
@@ -101,15 +125,15 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	if !info.IsDir() {
 		return b, fmt.Errorf("context %q must be a directory", context)
 	}
-	if *file == "" {
+	if file == "" {
 		// A context without a Dockerfile may name the same file Containerfile.
 		if _, err := os.Stat(filepath.Join(b.ContextDir, "Dockerfile")); os.IsNotExist(err) {
 			if other := filepath.Join(b.ContextDir, "Containerfile"); fileExists(other) {
-				*file = other
+				file = other
 			}
 		}
 	}
-	for _, t := range *tags {
+	for _, t := range tags {
 		tag, err := imageTag(t)
 		if err != nil {
 			return b, err
@@ -118,17 +142,17 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 			b.tags = append(b.tags, tag)
 		}
 	}
-	if *output != "" {
-		b.output, err = archiveDest(*output)
+	if output := f.String("output"); output != "" {
+		b.output, err = archiveDest(output)
 		if err != nil {
 			return b, err
 		}
 	}
 	var wanted []string
-	for _, arch := range *archs {
-		*platforms = append(*platforms, "linux/"+arch)
+	for _, arch := range f.StringSlice("arch") {
+		platforms = append(platforms, "linux/"+arch)
 	}
-	for _, p := range *platforms {
+	for _, p := range platforms {
 		if p == "linux/arm64/v8" {
 			p = "linux/arm64"
 		}
@@ -143,15 +167,15 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		wanted = []string{hostPlatform().String()}
 	}
 	dockerfileDir := "/run/timmy-context"
-	if *file != "" {
+	if file != "" {
 		dockerfileDir = "/run/timmy-dockerfile"
-		if *file == "-" {
+		if file == "-" {
 			b.Dockerfile, err = io.ReadAll(stdin)
 		} else {
-			b.Dockerfile, err = os.ReadFile(*file)
+			b.Dockerfile, err = os.ReadFile(file)
 			if err == nil {
 				var ignore []byte
-				ignore, err = os.ReadFile(*file + ".dockerignore")
+				ignore, err = os.ReadFile(file + ".dockerignore")
 				if os.IsNotExist(err) {
 					err = nil
 				} else if err == nil {
@@ -173,7 +197,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	for _, kv := range roomette.Proxies(os.Environ()) {
 		b.Build = append(b.Build, "--opt", "build-arg:"+kv)
 	}
-	for _, arg := range *buildArgs {
+	for _, arg := range f.StringSlice("build-arg") {
 		key, _, hasValue := strings.Cut(arg, "=")
 		if key == "" {
 			return b, errors.New("--build-arg requires a name")
@@ -187,13 +211,13 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		}
 		b.Build = append(b.Build, "--opt", "build-arg:"+arg)
 	}
-	if *target != "" {
-		b.Build = append(b.Build, "--opt", "target="+*target)
+	if target := f.String("target"); target != "" {
+		b.Build = append(b.Build, "--opt", "target="+target)
 	}
-	if *noCache {
+	if f.Bool("no-cache") {
 		b.Build = append(b.Build, "--no-cache")
 	}
-	if *pull {
+	if f.Bool("pull") {
 		b.Build = append(b.Build, "--opt", "image-resolve-mode=pull")
 	}
 	// buildctl parses the exporter options as CSV, including the comma-separated tag list.

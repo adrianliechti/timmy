@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -22,7 +23,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/spf13/pflag"
 )
 
 const refName = "org.opencontainers.image.ref.name"
@@ -91,9 +91,15 @@ type platformFlags struct{ platform, arch string }
 // chosen reports whether a flag chose the platform.
 func (p platformFlags) chosen() bool { return p.platform != "" || p.arch != "" }
 
-func (p *platformFlags) add(f *pflag.FlagSet, usage string) {
-	f.StringVar(&p.platform, "platform", "", usage+" (linux/arm64 or linux/amd64)")
-	f.StringVarP(&p.arch, "arch", "a", "", "The same by architecture alone (arm64 or amd64)")
+func platformOptions(usage string) []gocli.Flag {
+	return []gocli.Flag{
+		gocli.StringFlag{Name: "platform", Usage: usage + " (linux/arm64 or linux/amd64)"},
+		gocli.StringFlag{Name: "arch", Aliases: []string{"a"}, Usage: "The same by architecture alone (arm64 or amd64)"},
+	}
+}
+
+func platformFrom(cmd *gocli.Command) platformFlags {
+	return platformFlags{platform: cmd.String("platform"), arch: cmd.String("arch")}
 }
 
 // get returns the chosen platform, or fallback when no flag was given. With

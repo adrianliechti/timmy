@@ -107,6 +107,7 @@ func TestComposeProject(t *testing.T) {
 	dir := composeProject(t, map[string]string{
 		"compose.yaml": composeFile, ".env": "TAG=v2\n", "service.env": "FROM_FILE=file\nMODE=overridden\n",
 		"worker/Dockerfile.worker": "FROM scratch\n",
+		"local,dev.yaml":           "services:\n  proxy:\n    image: registry.example.test/proxy\n",
 	})
 	t.Setenv("FROM_HOST", "host")
 	must := func(args ...string) string {
@@ -120,6 +121,9 @@ func TestComposeProject(t *testing.T) {
 	if got := must("config", "--services"); got != "db\nweb\n" {
 		t.Fatalf("services: %q", got)
 	}
+	if got := must("-fcompose.yaml", "--file", "local,dev.yaml", "config", "--services"); got != "db\nproxy\nweb\n" {
+		t.Fatalf("services with an override file: %q", got)
+	}
 	if got := must("--profile", "jobs", "config", "--images"); got != "registry.example.test/db:latest\nregistry.example.test/web:v2\ndemo-worker:latest\n" {
 		t.Fatalf("images: %q", got)
 	}
@@ -129,7 +133,7 @@ func TestComposeProject(t *testing.T) {
 	if got := must("config"); !strings.Contains(got, "registry.example.test/web:v2") || !strings.Contains(got, "name: demo\n") {
 		t.Fatalf("config: %q", got)
 	}
-	for _, args := range [][]string{{"compose", "config", "missing"}, {"compose", "-f", "other.yaml", "config"}, {"compose", "run", "--pull", "sometimes"},
+	for _, args := range [][]string{{"compose", "config", "missing"}, {"compose", "-f", "other.yaml", "config"}, {"compose", "config", "-f", "compose.yaml"}, {"compose", "run", "--pull", "sometimes"},
 		{"compose", "run", "--build", "--no-build"}, {"compose", "run", "--exit-code-from", "worker"}, {"compose", "images", "--format", "yaml"}} {
 		if _, _, err := run(args...); err == nil {
 			t.Errorf("accepted %v", args)

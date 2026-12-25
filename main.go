@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/adrianliechti/timmy/cli"
@@ -34,7 +35,12 @@ func main() {
 		if interrupted && errors.Is(err, context.Canceled) {
 			os.Exit(130)
 		}
-		fmt.Fprintln(os.Stderr, "timmy:", err)
+		// Parser errors already include the full command name.
+		message := err.Error()
+		if !strings.HasPrefix(message, "timmy:") && !strings.HasPrefix(message, "timmy ") {
+			message = "timmy: " + message
+		}
+		fmt.Fprintln(os.Stderr, message)
 		os.Exit(1)
 	}
 }

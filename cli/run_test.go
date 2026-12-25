@@ -23,6 +23,35 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 )
 
+func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
+	cmd, err := (Command{Name: name, Stdout: help}).app().Parse(append([]string{"run"}, args...))
+	if err != nil {
+		return runOptions{}, err
+	}
+	return runOptionsFrom(cmd)
+}
+
+func TestRunDockerArguments(t *testing.T) {
+	o, err := parseRun([]string{
+		"--rm", "-itp8080:80", "-eNAME=a,b", "--workdir=/tmp", "--cwd=/work",
+		`--cap-add="CHOWN",NET_RAW`, "--cap-add=SYS_BOOT", "--cap-drop=", "--entrypoint=",
+		"alpine", "--help", "", "--", "-it",
+	}, io.Discard, "timmy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.interactive || !o.tty || !slices.Equal(o.ports, []publishedPort{{"tcp", "0.0.0.0:8080", 80}}) ||
+		!slices.Contains(o.env, "NAME=a,b") || o.workdir != "/work" {
+		t.Errorf("unexpected options: %+v", o)
+	}
+	if !slices.Equal(o.capAdd, []string{"CHOWN", "NET_RAW", "SYS_BOOT"}) || o.capDrop == nil || len(o.capDrop) != 0 {
+		t.Errorf("cap-add %#v, cap-drop %#v", o.capAdd, o.capDrop)
+	}
+	if o.entrypoint == nil || len(o.entrypoint) != 0 || !slices.Equal(o.command, []string{"--help", "", "--", "-it"}) {
+		t.Errorf("entrypoint %#v, command %q", o.entrypoint, o.command)
+	}
+}
+
 func TestRunOptions(t *testing.T) {
 	o, err := parseRun([]string{"-p", "8080:80", "--publish", "127.0.0.1:5353:53/udp", "-v", "data:/data", "-v", "./config:/etc/config:ro", "app", "-p", "--flag"}, io.Discard, "timmy")
 	if err != nil {
@@ -47,7 +76,7 @@ func TestRunOptions(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{{"-p", "8080:65536", "app"}, {"-p", "host:80:80", "app"}, {"-p", "1:2/sctp", "app"}, {"-v", "foo:data", "app"}, {"-v", "foo:/data", "-v", "bar:/data", "app"},
-		{"--network", "bridge", "app"}, {"--network", "", "app"}} {
+		{"--network", "bridge", "app"}, {"--network", "", "app"}, {"--i", "app"}, {`--cap-add="CHOWN`, "app"}} {
 		if _, err := parseRun(args, io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted %v", args)
 		}

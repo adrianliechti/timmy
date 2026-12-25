@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/gofrs/flock"
-	"github.com/spf13/pflag"
 )
 
 // A daemon serves the Docker Engine API for the containers, images, volumes
@@ -46,31 +46,22 @@ type daemon struct {
 	stopping   bool           // The daemon stops: no container starts or restarts.
 }
 
-const daemonUsage = `Usage: %s daemon [OPTIONS]
-
-Serve the Docker Engine API, so that docker and docker compose use timmy.
-Each container runs in a guest of its own in the daemon's process.
-Press Ctrl-C to stop the daemon and its containers.
-
-Options:
-`
-
-func (cmd Command) daemon(ctx context.Context, args []string) error {
-	f := pflag.NewFlagSet("daemon", pflag.ContinueOnError)
-	f.SetOutput(cmd.Stdout)
-	host := f.StringP("host", "H", "", "Where to listen: unix://PATH, tcp://127.0.0.1:PORT, or on Windows npipe:////./pipe/NAME (default unix://$TIMMY_HOME/docker.sock, on Windows npipe:////./pipe/timmy)")
-	debug := f.Bool("debug", false, "Print each request of the API")
-	f.Usage = func() {
-		fmt.Fprintf(cmd.Stdout, daemonUsage, cmd.Name)
-		f.PrintDefaults()
+func (cmd Command) daemonCommand() *gocli.Command {
+	return &gocli.Command{
+		Name: "daemon", Category: "Containers", Usage: "Serve the Docker Engine API for docker and docker compose",
+		Description: "Each container runs in a guest of its own in the daemon's process. Press Ctrl-C to stop the daemon and its containers.",
+		Flags: []gocli.Flag{
+			gocli.StringFlag{Name: "host", Aliases: []string{"H"}, Usage: "Where to listen: unix://PATH, tcp://127.0.0.1:PORT, or on Windows npipe:////./pipe/NAME (default unix://$TIMMY_HOME/docker.sock, on Windows npipe:////./pipe/timmy)"},
+			gocli.BoolFlag{Name: "debug", Usage: "Print each request of the API"},
+		},
+		Action: cmd.serveDaemon,
 	}
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+}
+
+func (cmd Command) serveDaemon(ctx context.Context, f *gocli.Command) error {
+	host := f.String("host")
 	if f.NArg() > 0 {
-		return fmt.Errorf("daemon takes no arguments, got %q", f.Arg(0))
+		return fmt.Errorf("daemon takes no arguments, got %q", f.Args().First())
 	}
 	state, err := stateDir()
 	if err != nil {
@@ -88,26 +79,26 @@ func (cmd Command) daemon(ctx context.Context, args []string) error {
 		return fmt.Errorf("another timmy daemon uses %s", state)
 	}
 	defer lock.Close()
-	if *host == "" {
-		*host = defaultDaemonHost(state)
+	if host == "" {
+		host = defaultDaemonHost(state)
 	}
-	ln, err := listenDaemon(*host)
+	ln, err := listenDaemon(host)
 	if err != nil {
 		return err
 	}
 	d := newDaemon(ctx, cmd, state)
-	if scheme, socket, _ := strings.Cut(*host, "://"); scheme == "unix" || scheme == "npipe" {
+	if scheme, socket, _ := strings.Cut(host, "://"); scheme == "unix" || scheme == "npipe" {
 		d.socket = socket
 	}
-	d.debug = *debug
+	d.debug = f.Bool("debug")
 	d.run = d.runGuest
 	if err := d.load(); err != nil {
 		ln.Close()
 		return err
 	}
-	fmt.Fprintf(cmd.Stderr, "Docker API at %s\n\n", *host)
-	fmt.Fprintf(cmd.Stderr, "  export DOCKER_HOST=%s\n\n", *host)
-	fmt.Fprintf(cmd.Stderr, "or for a context of its own:\n\n  docker context create timmy --docker host=%s\n  docker context use timmy\n\n", *host)
+	fmt.Fprintf(cmd.Stderr, "Docker API at %s\n\n", host)
+	fmt.Fprintf(cmd.Stderr, "  export DOCKER_HOST=%s\n\n", host)
+	fmt.Fprintf(cmd.Stderr, "or for a context of its own:\n\n  docker context create timmy --docker host=%s\n  docker context use timmy\n\n", host)
 	fmt.Fprintln(cmd.Stderr, "Press Ctrl-C to stop the daemon and its containers.")
 	d.restartContainers()
 	server := &http.Server{Handler: d.handler(), ReadHeaderTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) }}

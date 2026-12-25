@@ -3,13 +3,15 @@ package cli
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/spf13/pflag"
 )
 
 // Command runs the subcommands in the caller's process.
@@ -39,88 +41,91 @@ func (c Command) Run(ctx context.Context, args []string) error {
 	if c.Stderr == nil {
 		c.Stderr = os.Stderr
 	}
-	if len(args) == 0 {
-		return errors.New(c.usage())
-	}
-	switch args[0] {
-	case "help", "--help", "-h":
-		fmt.Fprintln(c.Stdout, c.usage())
-		return nil
-	case "run":
-		o, err := parseRun(args[1:], c.Stdout, c.Name)
-		if errors.Is(err, pflag.ErrHelp) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return c.runContainer(ctx, o)
-	case "build":
-		b, err := parseBuild(args[1:], c.Stdin, c.Stdout, c.Name)
-		if errors.Is(err, pflag.ErrHelp) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return c.buildImage(ctx, b)
-	case "image", "i":
-		return c.imageCommand(ctx, args[1:])
-	case "volume", "v":
-		return c.volumeCommand(ctx, args[1:])
-	case "registry", "r":
-		c.Name += " registry"
-		if len(args) > 1 {
-			switch args[1] {
-			case "login":
-				return c.login(ctx, args[2:])
-			case "logout":
-				return c.logout(ctx, args[2:])
-			}
-		}
-		usage := fmt.Sprintf(registryUsage, c.Name)
-		if len(args) > 1 && args[1] != "--help" && args[1] != "-h" && args[1] != "help" {
-			return fmt.Errorf("unknown registry command %q\n%s", args[1], usage)
-		}
-		fmt.Fprintln(c.Stdout, usage)
-		return nil
-	case "compose":
-		return c.compose(ctx, args[1:])
-	case "daemon":
-		return c.daemon(ctx, args[1:])
-	}
-	// The commands used to be spelled as Docker's are. Point to the new place.
-	if moved, ok := map[string]string{
-		"pull": "image pull", "push": "image push", "images": "image list", "tag": "image tag", "rmi": "image delete",
-		"save": "image save", "load": "image load", "login": "registry login", "logout": "registry logout",
-	}[args[0]]; ok {
-		return fmt.Errorf("unknown command %q, use %s %s", args[0], c.Name, moved)
-	}
-	return fmt.Errorf("unknown command %q\n%s", args[0], c.usage())
+	return c.app().RunArgs(ctx, args)
 }
 
-const registryUsage = `Usage: %[1]s COMMAND
+func (c Command) app() *gocli.Command {
+	app := &gocli.Command{
+		Name:                  c.Name,
+		Usage:                 "Build and run Linux AMD64 and ARM64 images",
+		Reader:                c.Stdin,
+		Writer:                c.Stdout,
+		ErrWriter:             c.Stderr,
+		StrictFlagNames:       true,
+		EnableShellCompletion: !strings.ContainsAny(c.Name, " \t"),
+		Commands: []*gocli.Command{
+			c.runCommand(),
+			c.composeCommand(),
+			c.volumeCommand(),
+			c.daemonCommand(),
+			c.buildCommand(),
+			c.imageCommand(),
+			c.registryCommand(),
+		},
+	}
+	setUsage(app, c.Name)
+	return app
+}
 
-Commands:
-  login    Log in to a registry
-  logout   Log out of a registry
+// Keep the Docker-style synopsis, including the full invocation when embedded.
+// Aliases in the input still show the canonical command in help.
+func setUsage(cmd *gocli.Command, name string) {
+	cmd.UsageText = "Usage: " + name
+	if len(cmd.Flags) != 0 {
+		cmd.UsageText += " [OPTIONS]"
+	}
+	if len(cmd.Commands) != 0 {
+		cmd.UsageText += " COMMAND"
+		cmd.StopOnNthArg = new(1)
+		cmd.Action = groupHelp
+	} else if cmd.ArgsUsage != "" {
+		cmd.UsageText += " " + cmd.ArgsUsage
+	}
+	for _, child := range cmd.Commands {
+		setUsage(child, name+" "+child.Name)
+	}
+}
 
-Use '%[1]s COMMAND --help' for options.`
+func groupHelp(_ context.Context, cmd *gocli.Command) error {
+	if cmd != cmd.Root() && cmd.NArg() == 0 {
+		return gocli.ShowCommandHelp(cmd)
+	}
 
-func (c Command) usage() string {
-	return fmt.Sprintf(`Usage: %[1]s COMMAND
+	// A missing top-level command or an unknown command is a usage error.
+	// The parent application decides where to print it.
+	var out strings.Builder
+	if cmd.NArg() != 0 {
+		group := ""
+		if cmd != cmd.Root() {
+			group = cmd.Name + " "
+		}
+		fmt.Fprintf(&out, "unknown %scommand %q\n", group, cmd.Args().First())
+	}
+	cmd.Writer = &out
+	if err := gocli.ShowCommandHelp(cmd); err != nil {
+		return err
+	}
+	return errors.New(strings.TrimSuffix(out.String(), "\n"))
+}
 
-Containers:
-  run           Run a container
-  compose       Run the services of a Compose file
-  volume, v     Manage volumes: create, list, inspect, delete, prune
-  daemon        Serve the Docker API, for docker and docker compose
+// Docker parses capabilities and build platforms as CSV records. Other
+// repeatable options, such as --mount, keep each occurrence intact.
+type csvList []string
 
-Images:
-  build         Build an image from a Dockerfile
-  image, i      Manage images: list, inspect, pull, push, tag, delete, save, load
-  registry, r   Log in to a registry, or out of it
+func (v *csvList) String() string { return strings.Join(*v, ",") }
+func (v *csvList) Get() any       { return []string(*v) }
 
-Build and run Linux AMD64 and ARM64 images.
-Use '%[1]s COMMAND --help' for options.`, c.Name)
+func (v *csvList) Set(s string) error {
+	if s == "" {
+		if *v == nil {
+			*v = csvList{}
+		}
+		return nil
+	}
+	fields, err := csv.NewReader(strings.NewReader(s)).Read()
+	if err != nil {
+		return err
+	}
+	*v = append(*v, fields...)
+	return nil
 }

@@ -13,21 +13,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/docker/go-units"
 	"github.com/gofrs/flock"
-	"github.com/spf13/pflag"
 )
-
-const volumeUsage = `Usage: %[1]s COMMAND
-
-Commands:
-  create       Create a volume
-  list, ls     List volumes
-  inspect      Show volumes in JSON
-  delete, rm   Delete volumes
-  prune        Delete the volumes that no running container uses
-
-Use '%[1]s COMMAND --help' for options.`
 
 // A volume is a directory below volumes in the state directory. Its lock,
 // below volumes/.locks, is shared by each container that mounts it, and held
@@ -40,55 +29,35 @@ type volumeInfo struct {
 
 var errNoVolume = errors.New("no volume")
 
-func (cmd Command) volumeCommand(ctx context.Context, args []string) error {
-	cmd.Name += " volume"
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintf(cmd.Stdout, volumeUsage+"\n", cmd.Name)
-		return nil
+func (cmd Command) volumeCommand() *gocli.Command {
+	return &gocli.Command{
+		Name: "volume", Aliases: []string{"v"}, Category: "Containers", Usage: "Manage volumes",
+		Commands: []*gocli.Command{
+			{Name: "create", Usage: "Create a volume", ArgsUsage: "NAME", ValidateArgs: gocli.ExactArgs(1), Action: cmd.volumeAction},
+			{
+				Name: "list", Aliases: []string{"ls"}, Usage: "List volumes", ValidateArgs: gocli.ExactArgs(0), Action: cmd.volumeAction,
+				Flags: []gocli.Flag{
+					gocli.BoolFlag{Name: "quiet", Aliases: []string{"q"}, Usage: "Only print the volume names"},
+					gocli.StringFlag{Name: "format", Value: "table", Usage: "Output format (table or json)"},
+				},
+			},
+			{Name: "inspect", Usage: "Show volumes in JSON", ArgsUsage: "NAME [NAME...]", ValidateArgs: gocli.MinimumArgs(1), Action: cmd.volumeAction},
+			{
+				Name: "delete", Aliases: []string{"rm"}, Usage: "Delete volumes", ArgsUsage: "[NAME...]", Action: cmd.volumeAction,
+				Flags: []gocli.Flag{gocli.BoolFlag{Name: "all", Aliases: []string{"a"}, Usage: "Delete all volumes"}},
+			},
+			{Name: "prune", Usage: "Delete the volumes that no running container uses", ValidateArgs: gocli.ExactArgs(0), Action: cmd.volumeAction},
+		},
 	}
-	command := args[0]
-	switch command {
-	case "ls":
-		command = "list"
-	case "rm":
-		command = "delete"
-	}
-	f := pflag.NewFlagSet(command, pflag.ContinueOnError)
-	f.SetOutput(cmd.Stdout)
-	var usage, format string
-	var all, quiet bool
-	switch command {
-	case "create":
-		usage = "NAME"
-	case "list":
-		usage = "[OPTIONS]"
-		f.BoolVarP(&quiet, "quiet", "q", false, "Only print the volume names")
-		f.StringVar(&format, "format", "table", "Output format (table or json)")
-	case "inspect":
-		usage = "NAME [NAME...]"
-	case "delete":
-		usage = "[OPTIONS] [NAME...]"
-		f.BoolVarP(&all, "all", "a", false, "Delete all volumes")
-	case "prune":
-		usage = ""
-	default:
-		return fmt.Errorf("unknown volume command %q\n%s", args[0], fmt.Sprintf(volumeUsage, cmd.Name))
-	}
-	f.Usage = func() {
-		fmt.Fprintf(cmd.Stdout, "Usage: %s %s %s\n", cmd.Name, command, usage)
-		f.PrintDefaults()
-	}
-	if err := f.Parse(args[1:]); errors.Is(err, pflag.ErrHelp) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+}
+
+func (cmd Command) volumeAction(_ context.Context, f *gocli.Command) error {
 	state, err := stateDir()
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(state, "volumes")
-	if command == "create" || command == "delete" || command == "prune" {
+	if f.Name == "create" || f.Name == "delete" || f.Name == "prune" {
 		// Only the user may read the state, as every other command makes it.
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
@@ -99,43 +68,36 @@ func (cmd Command) volumeCommand(ctx context.Context, args []string) error {
 			return fmt.Errorf("invalid volume name %q", name)
 		}
 	}
-	switch command {
+	switch f.Name {
 	case "create":
-		if f.NArg() == 1 {
-			return cmd.createVolume(dir, f.Arg(0))
-		}
+		return cmd.createVolume(dir, f.Args().First())
 	case "list":
-		if f.NArg() == 0 {
-			volumes, err := listVolumes(dir)
-			if err != nil {
-				return err
-			}
-			return writeVolumes(cmd.Stdout, volumes, format, quiet)
+		volumes, err := listVolumes(dir)
+		if err != nil {
+			return err
 		}
+		return writeVolumes(cmd.Stdout, volumes, f.String("format"), f.Bool("quiet"))
 	case "inspect":
-		if f.NArg() > 0 {
-			return cmd.inspectVolumes(dir, f.Args())
-		}
+		return cmd.inspectVolumes(dir, f.Args())
 	case "delete":
-		if all != (f.NArg() > 0) {
-			names := f.Args()
-			if all {
-				if names, err = volumeNames(dir); err != nil {
-					return err
-				}
-			}
-			return cmd.deleteVolumes(dir, names, false)
+		if f.Bool("all") == f.Args().Present() {
+			return errors.New("specify either volume names or --all")
 		}
-	case "prune":
-		if f.NArg() == 0 {
-			names, err := volumeNames(dir)
-			if err != nil {
+		names := f.Args()
+		if f.Bool("all") {
+			if names, err = volumeNames(dir); err != nil {
 				return err
 			}
-			return cmd.deleteVolumes(dir, names, true)
 		}
+		return cmd.deleteVolumes(dir, names, false)
+	case "prune":
+		names, err := volumeNames(dir)
+		if err != nil {
+			return err
+		}
+		return cmd.deleteVolumes(dir, names, true)
 	}
-	return fmt.Errorf("usage: %s %s %s", cmd.Name, command, usage)
+	return fmt.Errorf("unknown volume command %q", f.Name)
 }
 
 func (cmd Command) createVolume(dir, name string) error {

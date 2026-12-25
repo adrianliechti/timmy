@@ -6,9 +6,9 @@ import (
 	"runtime"
 	"strconv"
 
+	gocli "github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/roomette"
 	"github.com/docker/go-units"
-	"github.com/spf13/pflag"
 )
 
 // guestSize is how many CPUs and how much memory a guest has. Zero is the
@@ -51,10 +51,14 @@ func (s guestSize) or(defaults guestSize) guestSize {
 // sizeFlags are --cpus and --memory of run and build.
 type sizeFlags struct{ cpus, memory string }
 
-func (s *sizeFlags) add(f *pflag.FlagSet, cpus, memory string) {
-	f.StringVar(&s.cpus, "cpus", "", cpus)
-	f.StringVar(&s.memory, "memory", "", memory)
+func sizeFrom(cmd *gocli.Command) sizeFlags {
+	return sizeFlags{cpus: cmd.String("cpus"), memory: cmd.String("memory")}
 }
+
+var (
+	builderCPUFlag    = gocli.StringFlag{Name: "cpus", Usage: "CPUs of the builder's guest, up to 16 (default half of the host's)"}
+	builderMemoryFlag = gocli.StringFlag{Name: "memory", Usage: "Memory of the builder's guest, such as 8g (default 4g)"}
+)
 
 // get returns the size that the flags ask for.
 func (s sizeFlags) get() (guestSize, error) {
