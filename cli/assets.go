@@ -1,7 +1,6 @@
 package cli
 
 import (
-	_ "embed"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,14 +9,6 @@ import (
 	"github.com/adrianliechti/roomette"
 	"github.com/adrianliechti/roomette/zdisk"
 )
-
-// The guest's root file system is Alpine with BuildKit, crun and tini.
-// internal/guest/build.sh builds it with Docker from the Dockerfile there
-// and compresses it. The guest gets the image's bytes: what it reads is
-// decompressed here, from the executable.
-//
-//go:embed assets/guest.erofs.zst
-var guestImage string
 
 func embeddedDisk(data string) (roomette.Disk, error) {
 	image, err := zdisk.Open(strings.NewReader(data), int64(len(data)))

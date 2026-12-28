@@ -3,29 +3,41 @@ package cli
 import (
 	"bytes"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
-//go:embed assets/guest.erofs.zst.sha256
-var guestImageSum string
-
 // The kernel's /init accepts the embedded image as its root: an EROFS volume
 // labelled kwroot, decompressed from the executable and served read-only. It
-// is the image whose checksum the build recorded.
+// is the image of the host's processor. Those of both processors have the
+// checksums that the build recorded.
 func TestEmbeddedGuestImage(t *testing.T) {
-	pin := strings.Fields(guestImageSum)
-	if len(pin) != 2 || pin[1] != "guest.erofs.zst" {
-		t.Fatalf("assets/guest.erofs.zst.sha256 is %q, want the SHA-256 of guest.erofs.zst", guestImageSum)
-	}
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(guestImage))); got != pin[0] {
-		t.Fatalf("assets/guest.erofs.zst SHA-256 is %s, want %s: run internal/guest/build.sh", got, pin[0])
+	for _, arch := range []string{"arm64", "amd64"} {
+		name := "guest-" + arch + ".erofs.zst"
+		sum, err := os.ReadFile(filepath.Join("assets", name+".sha256"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := strings.Fields(string(sum))
+		if len(pin) != 2 || pin[1] != name {
+			t.Fatalf("assets/%s.sha256 is %q, want the SHA-256 of %s", name, sum, name)
+		}
+		image, err := os.ReadFile(filepath.Join("assets", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("%x", sha256.Sum256(image)); got != pin[0] {
+			t.Fatalf("assets/%s SHA-256 is %s, want %s: run internal/guest/build.sh", name, got, pin[0])
+		}
+		if (string(image) == guestImage) != (arch == runtime.GOARCH) {
+			t.Fatalf("the executable for %s has the wrong image", runtime.GOARCH)
+		}
 	}
 	t.Setenv("ROOMETTE_DIR", "")
 	t.Setenv("ROOMETTE_KERNEL", "")

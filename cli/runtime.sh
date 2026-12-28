@@ -6,10 +6,10 @@
 # container with its mount/PID namespaces while leaving cgroups to the VM.
 #
 # BuildKit's seccomp profile names the architectures of the machine that it
-# was built for, arm64's, and the kernel kills a process whose system calls
-# come from another. Roomette runs amd64 programs as x86-64 tasks. Allow them
-# the same calls by name, and the two that only x86-64 has, as BuildKit's
-# profile does on an amd64 machine.
+# was built for, arm64's or amd64's, and the kernel kills a process whose
+# system calls come from another. Roomette runs programs of both. Allow those
+# of the other the same calls by name, and amd64's the two that only x86-64
+# has, as BuildKit's profile does on an amd64 machine.
 #
 # A RUN step trusts the host's certificate authorities, such as a company's
 # root for a proxy that inspects TLS, as BuildKit does when it pulls. Those
@@ -34,6 +34,8 @@ config=$bundle/config.json
 if [ -f "$config" ] && grep -q '"SCMP_ARCH_AARCH64"' "$config" && ! grep -q '"SCMP_ARCH_X86_64"' "$config"; then
     sed -i -e 's/"SCMP_ARCH_AARCH64"/"SCMP_ARCH_AARCH64","SCMP_ARCH_X86_64"/' \
         -e 's/"syscalls":\[/"syscalls":[{"names":["arch_prctl","modify_ldt"],"action":"SCMP_ACT_ALLOW"},/' "$config"
+elif [ -f "$config" ] && grep -q '"SCMP_ARCH_X86_64"' "$config" && ! grep -q '"SCMP_ARCH_AARCH64"' "$config"; then
+    sed -i 's/"SCMP_ARCH_X86_64"/"SCMP_ARCH_X86_64","SCMP_ARCH_AARCH64"/' "$config"
 fi
 # worker.sh puts the host's certificates here, unless the build keeps them
 # out of its steps.

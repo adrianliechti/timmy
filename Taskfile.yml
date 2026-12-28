@@ -30,7 +30,7 @@ tasks:
       - go build .
 
   guest:build:
-    desc: Rebuild the embedded guest image with Docker
+    desc: Rebuild the guest images for ARM64 and x86-64 with Docker
     cmds:
       - sh "{{.TASKFILE_DIR}}/internal/guest/build.sh" {{.CLI_ARGS}}
       - go test ./cli -run '^TestEmbeddedGuestImage$'
