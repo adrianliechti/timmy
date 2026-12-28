@@ -96,6 +96,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Where the runner has KVM, Roomette runs programs of its processor
+      # directly. The other hosts translate all of them.
+      - name: Let the tests use KVM
+        if: runner.os == 'Linux'
+        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; else echo "This runner has no KVM"; fi
+
       # Roomette's tool for its own CI, at the version that go.mod pins,
       # names the host and summarizes go test -json.
       - name: Host
